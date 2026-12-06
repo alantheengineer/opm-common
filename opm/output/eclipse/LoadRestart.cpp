@@ -1158,6 +1158,18 @@ namespace {
             xg_nwrk.nodeData[gname].pressure = node_pressure;
         }
 
+        {
+            const auto& doubhead = rst_view->doubhead();
+
+            if (doubhead.size() > VI::doubhead::GRlastUpd) {
+                const auto last_update = doubhead[VI::doubhead::GRlastUpd];
+
+                if (std::isfinite(last_update) && (last_update >= 0.0)) {
+                    xg_nwrk.guideRateLastUpdate = usys.to_si(M::time, last_update);
+                }
+            }
+        }
+
         return xg_nwrk;
     }
 
@@ -1524,6 +1536,19 @@ namespace {
 
         update("GCT",  xgrp[VI::XGroup::index::GasConsumptionTotal]);
         update("GIMT", xgrp[VI::XGroup::index::GasImportTotal]);
+
+        // The restart file has no item for the cumulative gas sales volume,
+        // but it is fully determined by the other gas cumulatives, whose
+        // summary evaluation uses the same efficiency factors:
+        // xGST = xGPT - xGIT + xGIMT - xGCT.
+        const auto gasSalesTotal =
+            xgrp[VI::XGroup::index::GasPrTotal]
+            - xgrp[VI::XGroup::index::GasInjTotal]
+            + xgrp[VI::XGroup::index::GasImportTotal]
+            - xgrp[VI::XGroup::index::GasConsumptionTotal];
+
+        update("GST", gasSalesTotal);
+        update("SGT", gasSalesTotal);
 
         if (isTemp || !tracer_config.empty()) {
             assign_group_tracer_cumulatives(group, groupID,

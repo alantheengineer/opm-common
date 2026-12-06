@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -111,11 +112,28 @@ namespace Opm { namespace data {
         GroupConstraints currentControl;
         GroupGuideRates  guideRates{};
 
+        /// Gas consumption rate of the group and its subordinate groups,
+        /// limited to the gas the group produces and imports.  SI gas surface
+        /// rate, positive for consumption.  The rates of the subordinate
+        /// groups are included times their efficiency factors (GEFAC); the
+        /// group's own factor is not applied.  The value is read for each
+        /// group, FIELD included, without summing over subordinate groups,
+        /// and must be the same on all processes.  Unset when the simulator
+        /// did not compute it; the summary output then uses the GCONSUMP
+        /// input instead.
+        std::optional<double> gasConsumptionRate{};
+
         template <class MessageBufferType>
         void write(MessageBufferType& buffer) const
         {
             this->currentControl.write(buffer);
             this->guideRates    .write(buffer);
+
+            const int hasGasConsumption = this->gasConsumptionRate.has_value();
+            buffer.write(hasGasConsumption);
+            if (hasGasConsumption) {
+                buffer.write(*this->gasConsumptionRate);
+            }
         }
 
         template <class MessageBufferType>
@@ -123,12 +141,24 @@ namespace Opm { namespace data {
         {
             this->currentControl.read(buffer);
             this->guideRates    .read(buffer);
+
+            int hasGasConsumption = 0;
+            buffer.read(hasGasConsumption);
+            if (hasGasConsumption) {
+                double rate = 0.0;
+                buffer.read(rate);
+                this->gasConsumptionRate = rate;
+            }
+            else {
+                this->gasConsumptionRate.reset();
+            }
         }
 
         bool operator==(const GroupData& other) const
         {
-            return this->currentControl == other.currentControl
-                && this->guideRates     == other.guideRates;
+            return this->currentControl     == other.currentControl
+                && this->guideRates         == other.guideRates
+                && this->gasConsumptionRate == other.gasConsumptionRate;
         }
 
         template<class Serializer>
@@ -136,12 +166,14 @@ namespace Opm { namespace data {
         {
             serializer(currentControl);
             serializer(guideRates);
+            serializer(gasConsumptionRate);
         }
 
         static GroupData serializationTestObject()
         {
           return GroupData{GroupConstraints::serializationTestObject(),
-                           GroupGuideRates::serializationTestObject()};
+                           GroupGuideRates::serializationTestObject(),
+                           123.4};
         }
     };
 
@@ -236,6 +268,10 @@ namespace Opm { namespace data {
         std::map<std::string, BranchData> branchData {};
         std::map<std::string, BranchData> convergedBranchData {};
 
+        /// Time of the last general guide rate update, in seconds since
+        /// the start of the simulation.  Nullopt if not known.
+        std::optional<double> guideRateLastUpdate {};
+
         template <class MessageBufferType>
         void write(MessageBufferType& buffer) const
         {
@@ -243,6 +279,9 @@ namespace Opm { namespace data {
             this->writeMap(this->nodeData, buffer);
             this->writeMap(this->branchData, buffer);
             this->writeMap(this->convergedBranchData, buffer);
+
+            // A time is never negative, so a negative value means nullopt.
+            buffer.write(this->guideRateLastUpdate.value_or(-1.0));
         }
 
         template <class MessageBufferType>
@@ -252,6 +291,20 @@ namespace Opm { namespace data {
             this->readMap(buffer, this->nodeData);
             this->readMap(buffer, this->branchData);
             this->readMap(buffer, this->convergedBranchData);
+
+            // Like the maps, merge into existing values.  The time is the
+            // earliest of the times read, and a buffer without a time does
+            // not clear a time read from another buffer.  This relies on
+            // clear() being called before the data of all processes is
+            // read, so that no time from an earlier exchange is kept.
+            double lastUpdate{};
+            buffer.read(lastUpdate);
+            if ((lastUpdate >= 0.0) &&
+                (! this->guideRateLastUpdate.has_value() ||
+                 (lastUpdate < *this->guideRateLastUpdate)))
+            {
+                this->guideRateLastUpdate = lastUpdate;
+            }
         }
 
         bool operator==(const GroupAndNetworkValues& other) const
@@ -259,7 +312,8 @@ namespace Opm { namespace data {
             return (this->groupData == other.groupData)
                 && (this->nodeData  == other.nodeData)
                 && (this->branchData == other.branchData)
-                && (this->convergedBranchData == other.convergedBranchData);
+                && (this->convergedBranchData == other.convergedBranchData)
+                && (this->guideRateLastUpdate == other.guideRateLastUpdate);
         }
 
         void clear()
@@ -268,6 +322,7 @@ namespace Opm { namespace data {
             this->nodeData.clear();
             this->branchData.clear();
             this->convergedBranchData.clear();
+            this->guideRateLastUpdate.reset();
         }
 
         template<class Serializer>
@@ -277,6 +332,7 @@ namespace Opm { namespace data {
             serializer(nodeData);
             serializer(branchData);
             serializer(convergedBranchData);
+            serializer(guideRateLastUpdate);
         }
 
         static GroupAndNetworkValues serializationTestObject()
@@ -285,7 +341,8 @@ namespace Opm { namespace data {
                         {{"test_data", GroupData::serializationTestObject()}},
                         {{"test_node", NodeData::serializationTestObject()}},
                         {{"test_branch", BranchData::serializationTestObject()}},
-                        {{"test_converged_branch", BranchData::serializationTestObject()}}
+                        {{"test_converged_branch", BranchData::serializationTestObject()}},
+                        123.456
                    };
         }
 

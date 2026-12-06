@@ -35,6 +35,8 @@
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp>
 #include <opm/material/viscositymodels/ViscosityModels.hpp>
 
+#include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
+
 #include <string_view>
 
 namespace Opm {
@@ -69,7 +71,15 @@ namespace Opm {
         using ViscosityModel = typename Opm::ViscosityModels<Scalar, Co2BrineFluidSystem<Scalar>>;
 
         using CubicEOS = typename Opm::CubicEOS<Scalar, Co2BrineFluidSystem<Scalar>>;
+        using EOSType = CompositionalConfig::EOSType;
 
+        //! The equation of state, Peng-Robinson unless set.
+        static EOSType eosType()
+        { return eos_type_; }
+
+        //! Set the equation of state.
+        static void setEosType(const EOSType type)
+        { eos_type_ = type; }
 
         /*!
          * \brief The acentric factor of a component [].
@@ -213,6 +223,8 @@ namespace Opm {
             return phi;
         }
 
+    private:
+        static inline EOSType eos_type_ = EOSType::PR;
     };
 }
 #endif //OPM_CO2BRINEFLUIDSYSTEM_HH

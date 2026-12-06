@@ -51,7 +51,6 @@
 #include <vector>
 
 using Scalar = double;
-using EOSType = Opm::CompositionalConfig::EOSType;
 using Opm::FlashTest::ExpectedPhase;
 using Opm::FlashTest::FlashCase;
 using Opm::FlashTest::FlashResult;
@@ -124,8 +123,7 @@ void checkExpectedPhase(const FlashCase<numComponents>& testCase,
 // fugacityCoefficient path PTFlash itself uses.
 template <class FluidSystem, class FluidState>
 void checkTwoPhaseInvariants(const FluidState& fluid_state,
-                             const std::array<double, FluidSystem::numComponents>& z,
-                             const EOSType eos_type)
+                             const std::array<double, FluidSystem::numComponents>& z)
 {
     constexpr int numComponents = FluidSystem::numComponents;
 
@@ -137,7 +135,7 @@ void checkTwoPhaseInvariants(const FluidState& fluid_state,
     // fugacity coefficients must be captured before updatePhase(gas); do not
     // interleave the phases in a refactor.
     using ParamCache = typename FluidSystem::template ParameterCache<typename FluidState::ValueType>;
-    ParamCache paramCache(eos_type);
+    ParamCache paramCache(/*eosRegionIdx=*/0);
     paramCache.updatePhase(fluid_state, FluidSystem::oilPhaseIdx);
     std::array<double, numComponents> phi_oil;
     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
@@ -214,6 +212,36 @@ BOOST_AUTO_TEST_CASE(SinglePhaseVaporF1)
     checkExpectedPhase(testCase, outcome.summary);
 }
 
+// A lean feed (10 % C1) at 1 bar is a single vapour from 447 to 549 K, where
+// the stability test still finds a trial phase. The split failed there at
+// every temperature (#5533); substitution now returns the single vapour.
+// Newton is left out: from the trial's ratios it converges to L > 1 here.
+BOOST_AUTO_TEST_CASE(LeanFeedSingleVapourF1)
+{
+    const std::array<double, numComponentsF1> leanZ = {0.1, 0.9};
+    for (const auto method : {Opm::PTFlashMethod::Ssi, Opm::PTFlashMethod::SsiNewton}) {
+        std::vector<double> failed;
+        for (double T = 447.; T <= 549.; T += 1.) {
+            FlashCase<numComponentsF1> testCase{"lean feed F1", 1e5, T, leanZ};
+            testCase.method = method;
+            try {
+                const auto result = runFlash<FluidSystemF1, EvaluationF1>(testCase).summary;
+                if (!result.single_phase || std::abs(result.L) > SINGLE_PHASE_L_TOLERANCE) {
+                    failed.push_back(T);
+                }
+            }
+            catch (const std::exception&) {
+                failed.push_back(T);
+            }
+        }
+        BOOST_CHECK_MESSAGE(failed.empty(),
+                            Opm::ptFlashMethodToString(method)
+                                << ": no single vapour at " << failed.size()
+                                << " temperatures, the first at "
+                                << (failed.empty() ? 0. : failed.front()) << " K");
+    }
+}
+
 // Two-phase split invariants: normalization, mass balance, equal fugacity
 BOOST_AUTO_TEST_CASE(TwoPhaseInvariantsF1)
 {
@@ -222,7 +250,7 @@ BOOST_AUTO_TEST_CASE(TwoPhaseInvariantsF1)
 
     const auto outcome = runFlash<FluidSystemF1, EvaluationF1>(testCase);
     checkExpectedPhase(testCase, outcome.summary);
-    checkTwoPhaseInvariants<FluidSystemF1>(outcome.state, testCase.z, testCase.eos_type);
+    checkTwoPhaseInvariants<FluidSystemF1>(outcome.state, testCase.z);
 }
 
 // ssi / newton / ssi+newton converge to the same solution
@@ -256,6 +284,26 @@ BOOST_AUTO_TEST_CASE(MethodParityF1)
     }
 }
 
+// Near its critical point a methane-rich feed splits into two phases that
+// differ little: at 395 bar and 320 K the vapour-like trial phase grows to a
+// mole-number sum of only 1 + 6e-6, but the split, about half liquid, has
+// the lower Gibbs energy. Successive substitution alone does not converge
+// the split this close to the critical point; the Newton methods do.
+BOOST_AUTO_TEST_CASE(NearCriticalFeedSplitsF1)
+{
+    constexpr std::array<double, 2> methaneRichZ = {0.9, 0.1};
+    for (const auto method : {Opm::PTFlashMethod::Newton, Opm::PTFlashMethod::SsiNewton}) {
+        FlashCase<numComponentsF1> testCase{"near-critical feed F1", 395e5, 320., methaneRichZ};
+        testCase.method = method;
+        testCase.expected = ExpectedPhase::two_phase;
+        BOOST_TEST_CONTEXT("method " << Opm::ptFlashMethodToString(method)) {
+            const auto outcome = runFlash<FluidSystemF1, EvaluationF1>(testCase);
+            checkExpectedPhase(testCase, outcome.summary);
+            checkTwoPhaseInvariants<FluidSystemF1>(outcome.state, testCase.z);
+        }
+    }
+}
+
 // Ternary (F2) split satisfies the same invariants at the fixture's canonical
 // two-phase point; z ordering follows the F2 registration order
 // (Comp0 = CO2, Comp1 = C1, Comp2 = nC10).
@@ -266,5 +314,5 @@ BOOST_AUTO_TEST_CASE(TernaryInvariantsF2)
 
     const auto outcome = runFlash<FluidSystemF2, EvaluationF2>(testCase);
     checkExpectedPhase(testCase, outcome.summary);
-    checkTwoPhaseInvariants<FluidSystemF2>(outcome.state, testCase.z, testCase.eos_type);
+    checkTwoPhaseInvariants<FluidSystemF2>(outcome.state, testCase.z);
 }

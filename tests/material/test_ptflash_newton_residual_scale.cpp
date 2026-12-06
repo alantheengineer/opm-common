@@ -45,8 +45,6 @@
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
 #include <opm/material/fluidsystems/GenericOilGasWaterFluidSystem.hpp>
 
-#include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
-
 #include <array>
 #include <cmath>
 
@@ -58,7 +56,6 @@ using FluidSystem = Opm::GenericOilGasWaterFluidSystem<Scalar, numComponents, fa
 using Evaluation = Opm::DenseAd::Evaluation<Scalar, numComponents + 1>;
 using FluidState = Opm::CompositionalFluidState<Evaluation, FluidSystem>;
 using PtFlash = Opm::PTFlash<Scalar, FluidSystem>;
-using EOSType = Opm::CompositionalConfig::EOSType;
 using Composition = std::array<Scalar, numComponents>;
 
 // Methane, propane and eicosane from their pure-component data.
@@ -110,8 +107,7 @@ BOOST_AUTO_TEST_CASE(ColdFlashOfALeanGasConverges)
                 auto fs = makeColdState(pBar * 1.0e5, sweep.temperature, sweep.z);
                 bool singlePhase = true;
                 BOOST_REQUIRE_NO_THROW(singlePhase
-                                       = PtFlash::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8,
-                                                        EOSType::PR));
+                                       = PtFlash::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8));
                 BOOST_CHECK(!singlePhase);
                 const Scalar L = Opm::getValue(fs.L());
                 BOOST_CHECK(L > 0.0 && L < 2.0e-3);
@@ -125,9 +121,9 @@ BOOST_AUTO_TEST_CASE(SplitIsInEquilibrium)
     // Plain substitution does not converge here within its iteration budget
     // either, so check the split against the equations it solves.
     auto fs = makeColdState(160.0e5, 323.15, gas);
-    BOOST_REQUIRE_NO_THROW(PtFlash::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8, EOSType::PR));
+    BOOST_REQUIRE_NO_THROW(PtFlash::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8));
 
-    typename FluidSystem::template ParameterCache<Evaluation> paramCache(EOSType::PR);
+    typename FluidSystem::template ParameterCache<Evaluation> paramCache(/*eosRegionIdx=*/0);
     paramCache.updatePhase(fs, FluidSystem::oilPhaseIdx);
     paramCache.updatePhase(fs, FluidSystem::gasPhaseIdx);
 
