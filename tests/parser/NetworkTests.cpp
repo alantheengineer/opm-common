@@ -21,6 +21,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <opm/common/OpmLog/OpmLog.hpp>
+#include <opm/common/OpmLog/StreamLog.hpp>
 #include <opm/common/utility/OpmInputError.hpp>
 
 #include <opm/input/eclipse/EclipseState/Aquifer/NumericalAquifer/NumericalAquifers.hpp>
@@ -37,6 +39,7 @@
 #include <opm/input/eclipse/Schedule/Network/ExtNetwork.hpp>
 #include <opm/input/eclipse/Schedule/Network/Node.hpp>
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
+#include <opm/input/eclipse/Schedule/Well/Well.hpp>
 
 #include <opm/input/eclipse/Units/Units.hpp>
 
@@ -52,6 +55,7 @@
 #include <cstddef>
 #include <memory>
 #include <ranges>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -236,8 +240,12 @@ NODEPROP
     BOOST_CHECK(network.has_node("PLAT-AX"));
 }
 
-BOOST_AUTO_TEST_CASE(INVALID_VFP_NODE) {
+BOOST_AUTO_TEST_CASE(MANIFOLD_GROUP_OUTLET_VFP) {
     std::string deck_string = R"(
+RUNSPEC
+NETWORK
+ 3 2 /
+
 SCHEDULE
 
 GRUPTREE
@@ -255,7 +263,7 @@ GRUPTREE
 BRANPROP
 --  Downtree  Uptree   #VFP    ALQ
     B1         PLAT-A    5      1*      /
-    C1         PLAT-A    4      1*      /  --This is a choke branch - must have VFP=9999
+    C1         PLAT-A    4      1*      /
 /
 
 NODEPROP
@@ -266,7 +274,17 @@ NODEPROP
 /
 )";
 
-    BOOST_CHECK_THROW( make_schedule(deck_string), std::exception);
+    // C1 is a well group, so item 3 makes it a sub-sea manifold group. Its choke
+    // acts on the common THP of its wells, so the outlet branch may have a VFP table.
+    const auto sched = make_schedule(deck_string);
+    const auto& network = sched[0].network.get();
+    BOOST_CHECK(network.node("C1").as_choke());
+    BOOST_CHECK(network.node("C1").target_group() == "C1");
+
+    const auto C1_uptree = network.uptree_branch("C1");
+    BOOST_REQUIRE(C1_uptree.has_value());
+    BOOST_REQUIRE(C1_uptree->vfp_table().has_value());
+    BOOST_CHECK_EQUAL(*C1_uptree->vfp_table(), 4);
 }
 BOOST_AUTO_TEST_CASE(INVALID_AUTOCHOKE_NODE) {
     std::string deck_string = R"(
@@ -299,6 +317,128 @@ NODEPROP
 )";
 
     BOOST_CHECK_THROW( make_schedule(deck_string), std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(AUTOCHOKE_NODE_NOT_A_WELL_GROUP) {
+    // The automatic choke is implemented for sub-sea manifold well groups
+    // only.  It is rejected on a group of groups and on a node that is not
+    // a group, whatever the VFP table of its outlet branch.
+    const auto deck = [](const std::string_view node,
+                         const std::string_view as_choke,
+                         const int junction_vfp)
+    {
+        return fmt::format(R"(
+RUNSPEC
+NETWORK
+ 4 3 /
+
+SCHEDULE
+
+GRUPTREE
+ 'M5S'  'PLAT-A' /
+ 'B1'   'M5S'    /
+/
+
+BRANPROP
+--  Downtree  Uptree   #VFP    ALQ
+    B1        JUNC     5       1* /
+    JUNC      M5S      {2}     1* /
+    M5S       PLAT-A   9999    1* /
+/
+
+NODEPROP
+--  Node_name  Pr     autoChoke?  addGasLift?  Group_name
+    PLAT-A     21.0   NO          NO           1* /
+    {0}        1*     {1}         NO           1* /
+/
+)", node, as_choke, junction_vfp);
+    };
+
+    BOOST_CHECK_NO_THROW(make_schedule(deck("JUNC", "NO", 5)));
+    BOOST_CHECK_NO_THROW(make_schedule(deck("B1", "YES", 5)));
+
+    BOOST_CHECK_THROW(make_schedule(deck("JUNC", "YES", 5)), std::exception);
+    BOOST_CHECK_THROW(make_schedule(deck("JUNC", "YES", 9999)), std::exception);
+    BOOST_CHECK_THROW(make_schedule(deck("M5S", "YES", 5)), std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(AUTOCHOKE_GROUP_WITH_INJECTOR) {
+    // Making a well group an automatic choke puts its producers on THP
+    // control and takes them out of group control.  An injector in the
+    // same group must be left as it is.
+    const auto sched = make_schedule(R"(
+RUNSPEC
+OIL
+WATER
+GAS
+
+NETWORK
+ 2 1 /
+
+GRID
+
+PORO
+ 1000*0.3 /
+
+PERMX
+ 1000*100.0 /
+
+COPY
+ 'PERMX'  'PERMY' /
+ 'PERMX'  'PERMZ' /
+/
+
+SCHEDULE
+
+GRUPTREE
+ 'B1'    'PLAT-A'  /
+/
+
+WELSPECS
+ 'P1'  'B1'  1  1  1*  'OIL'   /
+ 'I1'  'B1'  5  5  1*  'WATER' /
+/
+
+COMPDAT
+ 'P1'  1  1  1  1  'OPEN'  1*  1.168  0.311  107.872  1*  1*  'Z'  21.925 /
+ 'I1'  5  5  1  1  'OPEN'  1*  1.168  0.311  107.872  1*  1*  'Z'  21.925 /
+/
+
+WCONPROD
+ 'P1'  'OPEN'  'ORAT'  1000  4*  50 /
+/
+
+WCONINJE
+ 'I1'  'WATER'  'OPEN'  'RATE'  2000  1*  300 /
+/
+
+BRANPROP
+--  Downtree  Uptree   #VFP    ALQ
+    B1        PLAT-A   9999    1*  /
+/
+
+NODEPROP
+--  Node_name Pr    autoChock?      addGasLift?     Group_name
+    PLAT-A    21.0  NO              NO              1*  /
+    B1        1*    YES             NO              1*  /
+/
+)");
+
+    BOOST_CHECK(sched[0].network.get().node("B1").as_choke());
+
+    const auto& producer = sched.getWell(/*wellName=*/"P1", /*timeStep=*/0);
+    BOOST_CHECK(producer.isProducer());
+    BOOST_CHECK(producer.getProductionProperties().controlMode == Well::ProducerCMode::THP);
+    BOOST_CHECK(!producer.isAvailableForGroupControl());
+
+    const auto& injector = sched.getWell(/*wellName=*/"I1", /*timeStep=*/0);
+    BOOST_CHECK(injector.isInjector());
+    BOOST_CHECK(injector.isAvailableForGroupControl());
+
+    const auto& injection = injector.getInjectionProperties();
+    BOOST_CHECK(injection.controlMode == Well::InjectorCMode::RATE);
+    BOOST_CHECK(injection.hasInjectionControl(Well::InjectorCMode::BHP));
+    BOOST_CHECK_CLOSE(injection.BHPTarget.get<double>(), 300.0, 1.0e-10);
 }
 
 BOOST_AUTO_TEST_CASE(OK) {
@@ -555,6 +695,42 @@ GRUPNET
     BOOST_CHECK(p.terminal_pressure());
     BOOST_CHECK_EQUAL(p.terminal_pressure().value(), 21 * 100000);
     BOOST_CHECK(p == network.roots()[0]);
+}
+
+BOOST_AUTO_TEST_CASE(StandardNetwork_NEFAC_Ignored)
+{
+    // NEFAC applies to extended networks only.  For a standard network it
+    // is ignored with a warning.
+    const std::string input = R"(
+
+SCHEDULE
+
+GRUPTREE
+'M5S'    'PLAT-A'  /
+'B1'     'M5S'  /
+/
+
+GRUPNET
+'PLAT-A'     21.000  5* /
+'M5S'  1*    3  1*        'NO'  2* /
+'B1'  1*     5  1*        'NO'  2* /
+/
+
+NEFAC
+'M5S'  0.9 /
+/)";
+
+    std::ostringstream warnings;
+    OpmLog::addBackend("STREAM",
+                       std::make_shared<StreamLog>(warnings, Log::MessageType::Warning));
+    BOOST_CHECK_NO_THROW(make_schedule(input));
+    OpmLog::removeBackend("STREAM");
+
+    // NEFAC is on line 16 of the input.
+    const auto log = warnings.str();
+    BOOST_CHECK_MESSAGE(log.find("NEFAC has no effect for a standard network") != std::string::npos,
+                        log);
+    BOOST_CHECK_MESSAGE(log.find("line 16") != std::string::npos, log);
 }
 
 BOOST_AUTO_TEST_SUITE_END()     // Basic_Functionality

@@ -114,7 +114,7 @@ phaseComposition(const FluidState& state, const unsigned phaseIdx)
 }
 
 // one phase at (T, p, w) as a plain-double state, with its parameter cache
-// updated for the given equation of state
+// updated for the fluid system's equation of state
 template <class FluidSystem>
 struct PhaseProbe
 {
@@ -123,8 +123,8 @@ struct PhaseProbe
 
     PhaseProbe(const double T, const double p,
                const std::array<double, FluidSystem::numComponents>& w,
-               const unsigned phaseIdx, const EOSType eosType)
-        : paramCache(eosType)
+               const unsigned phaseIdx)
+        : paramCache(/*eosRegionIdx=*/0)
     {
         fs.setTemperature(T);
         fs.setPressure(FluidSystem::oilPhaseIdx, p);
@@ -156,9 +156,9 @@ template <class FluidSystem>
 std::array<double, FluidSystem::numComponents>
 fluidSystemLnPhi(const double T, const double p,
                  const std::array<double, FluidSystem::numComponents>& w,
-                 const unsigned phaseIdx, const EOSType eosType)
+                 const unsigned phaseIdx)
 {
-    PhaseProbe<FluidSystem> probe(T, p, w, phaseIdx, eosType);
+    PhaseProbe<FluidSystem> probe(T, p, w, phaseIdx);
     std::array<double, FluidSystem::numComponents> lnPhi;
     for (int compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
         lnPhi[compIdx] = std::log(FluidSystem::fugacityCoefficient(probe.fs, probe.paramCache,
@@ -396,6 +396,7 @@ BOOST_AUTO_TEST_CASE(ResidualMatchesFugacityCoefficients)
 
     for (const auto eosType : {EOSType::PR, EOSType::PRCORR,
                                EOSType::SRK, EOSType::RK}) {
+        FluidSystemF1::setEosType(eosType);
         for (unsigned phaseIdx : {static_cast<unsigned>(FluidSystemF1::oilPhaseIdx),
                                   static_cast<unsigned>(FluidSystemF1::gasPhaseIdx)}) {
             BOOST_TEST_CONTEXT("F1, EoS " << Opm::CompositionalConfig::eosTypeToString(eosType)
@@ -403,9 +404,9 @@ BOOST_AUTO_TEST_CASE(ResidualMatchesFugacityCoefficients)
                 const auto w = phaseComposition<FluidSystemF1>(outcomeF1.state, phaseIdx);
                 const double expected = residualByFiniteDifference<numComponentsF1>(T, w,
                     [&](const double t) {
-                        return fluidSystemLnPhi<FluidSystemF1>(t, f1Pressure, w, phaseIdx, eosType);
+                        return fluidSystemLnPhi<FluidSystemF1>(t, f1Pressure, w, phaseIdx);
                     });
-                BOOST_CHECK_CLOSE(EnthalpyF1::phaseResidualEnthalpy(outcomeF1.state, phaseIdx, eosType),
+                BOOST_CHECK_CLOSE(EnthalpyF1::phaseResidualEnthalpy(outcomeF1.state, phaseIdx),
                                   expected, 1e-4); // [%]
             }
         }
@@ -424,9 +425,9 @@ BOOST_AUTO_TEST_CASE(ResidualMatchesFugacityCoefficients)
                 const auto w = phaseComposition<FluidSystemH1>(outcomeH1.state, phaseIdx);
                 const double expected = residualByFiniteDifference<numComponentsH1>(T, w,
                     [&](const double t) {
-                        return fluidSystemLnPhi<FluidSystemH1>(t, h1Pressure, w, phaseIdx, eosType);
+                        return fluidSystemLnPhi<FluidSystemH1>(t, h1Pressure, w, phaseIdx);
                     });
-                BOOST_CHECK_CLOSE(EnthalpyH1::phaseResidualEnthalpy(outcomeH1.state, phaseIdx, eosType),
+                BOOST_CHECK_CLOSE(EnthalpyH1::phaseResidualEnthalpy(outcomeH1.state, phaseIdx),
                                   expected, 1e-4); // [%]
             }
         }
@@ -453,7 +454,7 @@ BOOST_AUTO_TEST_CASE(HeavyComponentBelowFugacityLimit)
             const auto x = phaseComposition<FluidSystemH1>(outcome.state, oilPhaseIdx);
 
             // the case is in the limited regime
-            const PhaseProbe<FluidSystemH1> probe(T, h1Pressure, x, oilPhaseIdx, eosType);
+            const PhaseProbe<FluidSystemH1> probe(T, h1Pressure, x, oilPhaseIdx);
             const double phiLimited = FluidSystemH1::CubicEOS::computeFugacityCoefficient(
                 probe.fs, probe.paramCache, oilPhaseIdx, heavyIdx);
             const double phiCubic = std::exp(cubicLnPhi(probe, x, oilPhaseIdx)[heavyIdx]);
@@ -461,15 +462,15 @@ BOOST_AUTO_TEST_CASE(HeavyComponentBelowFugacityLimit)
 
             const double expected = residualByFiniteDifference<numComponentsH1>(T, x,
                 [&](const double t) {
-                    const PhaseProbe<FluidSystemH1> probeAtT(t, h1Pressure, x, oilPhaseIdx, eosType);
+                    const PhaseProbe<FluidSystemH1> probeAtT(t, h1Pressure, x, oilPhaseIdx);
                     auto lnPhi = cubicLnPhi(probeAtT, x, oilPhaseIdx);
                     for (int compIdx = 0; compIdx < numComponentsH1; ++compIdx) {
-                        lnPhi[compIdx] -= FluidSystemH1::volumeShift(compIdx)
+                        lnPhi[compIdx] -= FluidSystemH1::eosRegion(0).volumeShift(compIdx)
                                           * probeAtT.paramCache.Bi(oilPhaseIdx, compIdx);
                     }
                     return lnPhi;
                 });
-            const double residual = EnthalpyH1::phaseResidualEnthalpy(outcome.state, oilPhaseIdx, eosType);
+            const double residual = EnthalpyH1::phaseResidualEnthalpy(outcome.state, oilPhaseIdx);
             BOOST_CHECK_CLOSE(residual, expected, 1e-4); // [%]
             BOOST_CHECK_LT(residual, -40e3);             // [J/mol]: vaporization-enthalpy scale
         }
@@ -486,9 +487,9 @@ BOOST_AUTO_TEST_CASE(IdealGasLimit)
     const auto anchorOutcome = runFlash<FluidSystemF1, EvaluationF1>(anchor);
 
     const double resLow = EnthalpyF1::phaseResidualEnthalpy(
-        lowOutcome.state, FluidSystemF1::gasPhaseIdx, EOSType::PR);
+        lowOutcome.state, FluidSystemF1::gasPhaseIdx);
     const double resAnchor = EnthalpyF1::phaseResidualEnthalpy(
-        anchorOutcome.state, FluidSystemF1::gasPhaseIdx, EOSType::PR);
+        anchorOutcome.state, FluidSystemF1::gasPhaseIdx);
 
     BOOST_CHECK_LT(std::abs(resLow), 10.);   // [J/mol], near-ideal at 10 mbar
     BOOST_CHECK_LT(std::abs(resLow), 0.05 * std::abs(resAnchor));
@@ -509,14 +510,14 @@ BOOST_AUTO_TEST_CASE(DepartureCouplesToSplit)
 
     // (a) decomposition consistency of the model-switch overload
     const double viaMixture = Opm::getValue(EnthalpyF1::mixtureEnthalpy(
-        outcome.state, cpTable, EOSType::PR, Opm::EnthalpyModel::eos_departure));
+        outcome.state, cpTable, Opm::EnthalpyModel::eos_departure));
     const double L = outcome.summary.L;
     const double hOil = Opm::getValue(EnthalpyF1::phaseEnthalpy(
                             outcome.state, FluidSystemF1::oilPhaseIdx, cpTable))
-        + EnthalpyF1::phaseResidualEnthalpy(outcome.state, FluidSystemF1::oilPhaseIdx, EOSType::PR);
+        + EnthalpyF1::phaseResidualEnthalpy(outcome.state, FluidSystemF1::oilPhaseIdx);
     const double hGas = Opm::getValue(EnthalpyF1::phaseEnthalpy(
                             outcome.state, FluidSystemF1::gasPhaseIdx, cpTable))
-        + EnthalpyF1::phaseResidualEnthalpy(outcome.state, FluidSystemF1::gasPhaseIdx, EOSType::PR);
+        + EnthalpyF1::phaseResidualEnthalpy(outcome.state, FluidSystemF1::gasPhaseIdx);
     BOOST_CHECK_CLOSE(viaMixture, L*hOil + (1. - L)*hGas, 1e-9); // [%]
 
     // (b) the caloric cancellation is broken: departure H differs from the
@@ -529,7 +530,7 @@ BOOST_AUTO_TEST_CASE(DepartureCouplesToSplit)
 
     // (c) the liquid's residual is negative (attractive interactions)
     BOOST_CHECK_LT(EnthalpyF1::phaseResidualEnthalpy(
-        outcome.state, FluidSystemF1::oilPhaseIdx, EOSType::PR), 0.);
+        outcome.state, FluidSystemF1::oilPhaseIdx), 0.);
 }
 
 // The caloric seam is untouched: the model-switch overload with
@@ -544,7 +545,7 @@ BOOST_AUTO_TEST_CASE(CaloricSeamUnchanged)
     const double viaCaloric = Opm::getValue(
         EnthalpyF1::mixtureEnthalpy(outcome.state, cpTable));
     const double viaSwitch = Opm::getValue(EnthalpyF1::mixtureEnthalpy(
-        outcome.state, cpTable, EOSType::PR, Opm::EnthalpyModel::caloric));
+        outcome.state, cpTable, Opm::EnthalpyModel::caloric));
     BOOST_CHECK_CLOSE(viaCaloric, viaSwitch, 1e-12); // [%]
 }
 
@@ -559,14 +560,14 @@ BOOST_AUTO_TEST_CASE(DepartureDatumIsIdealGasAtT0)
     const double L = outcome.summary.L;
 
     const double H0 = EnthalpyF1::mixtureEnthalpy(
-        outcome.state, cpTable, EOSType::PR, Opm::EnthalpyModel::eos_departure);
+        outcome.state, cpTable, Opm::EnthalpyModel::eos_departure);
     double residual = 0.;
     if (L > 0.)
         residual += L * EnthalpyF1::phaseResidualEnthalpy(
-            outcome.state, FluidSystemF1::oilPhaseIdx, EOSType::PR);
+            outcome.state, FluidSystemF1::oilPhaseIdx);
     if (L < 1.)
         residual += (1. - L) * EnthalpyF1::phaseResidualEnthalpy(
-            outcome.state, FluidSystemF1::gasPhaseIdx, EOSType::PR);
+            outcome.state, FluidSystemF1::gasPhaseIdx);
 
     BOOST_CHECK_CLOSE(H0, residual, 1e-9); // [%]
     BOOST_CHECK_GT(std::abs(H0), 100.);    // [J/mol]: the residual is not part of the datum
@@ -587,13 +588,13 @@ BOOST_AUTO_TEST_CASE(ModelSwitchReturnsValueOnly)
     static_assert(!std::is_same_v<ValueType, Scalar>,
                   "the probe state must be AD-valued for this check to mean anything");
     static_assert(std::is_same_v<decltype(EnthalpyF1::mixtureEnthalpy(
-                                     outcome.state, cpTable, EOSType::PR,
+                                     outcome.state, cpTable,
                                      Opm::EnthalpyModel::eos_departure)),
                                  Scalar>,
                   "the model-switch mixtureEnthalpy must return a plain Scalar");
     static_assert(std::is_same_v<decltype(EnthalpyF1::phaseEnthalpy(
                                      outcome.state, FluidSystemF1::oilPhaseIdx, cpTable,
-                                     EOSType::PR, Opm::EnthalpyModel::eos_departure)),
+                                     Opm::EnthalpyModel::eos_departure)),
                                  Scalar>,
                   "the model-switch phaseEnthalpy must return a plain Scalar");
     static_assert(std::is_same_v<decltype(EnthalpyF1::mixtureEnthalpy(outcome.state, cpTable)),
@@ -601,7 +602,7 @@ BOOST_AUTO_TEST_CASE(ModelSwitchReturnsValueOnly)
                   "the caloric overload keeps the state's value type");
 
     // returning a plain Scalar does not change the value
-    BOOST_CHECK_CLOSE(EnthalpyF1::mixtureEnthalpy(outcome.state, cpTable, EOSType::PR,
+    BOOST_CHECK_CLOSE(EnthalpyF1::mixtureEnthalpy(outcome.state, cpTable,
                                                   Opm::EnthalpyModel::caloric),
                       Opm::getValue(EnthalpyF1::mixtureEnthalpy(outcome.state, cpTable)),
                       1e-12); // [%]
@@ -618,6 +619,7 @@ BOOST_AUTO_TEST_CASE(SinglePhaseUsesStableRoot)
     constexpr double p = 1e3;  // [Pa]
     constexpr std::array<double, numComponentsF1> z = {0.01, 0.99};
     const auto cpTable = Opm::FlashTest::f1CpTable();
+    FluidSystemF1::setEosType(EOSType::PR);
 
     Opm::CompositionalFluidState<double, FluidSystemF1> fs;
     fs.setTemperature(T);
@@ -630,9 +632,9 @@ BOOST_AUTO_TEST_CASE(SinglePhaseUsesStableRoot)
 
     // the state has three roots, and the two give very different residuals
     const double onLiquidRoot = EnthalpyF1::phaseResidualEnthalpy(
-        fs, FluidSystemF1::oilPhaseIdx, EOSType::PR);
+        fs, FluidSystemF1::oilPhaseIdx);
     const double onVapourRoot = EnthalpyF1::phaseResidualEnthalpy(
-        fs, FluidSystemF1::gasPhaseIdx, EOSType::PR);
+        fs, FluidSystemF1::gasPhaseIdx);
     BOOST_REQUIRE_LT(onLiquidRoot, -40e3);           // [J/mol]
     BOOST_REQUIRE_LT(std::abs(onVapourRoot), 100.);  // [J/mol]
 
@@ -640,7 +642,7 @@ BOOST_AUTO_TEST_CASE(SinglePhaseUsesStableRoot)
     for (const double L : {1., 0.}) {
         fs.setLvalue(L);
         const double hIdeal = Opm::getValue(EnthalpyF1::mixtureEnthalpy(fs, cpTable));
-        const double h = EnthalpyF1::mixtureEnthalpy(fs, cpTable, EOSType::PR,
+        const double h = EnthalpyF1::mixtureEnthalpy(fs, cpTable,
                                                      Opm::EnthalpyModel::eos_departure);
         BOOST_TEST_CONTEXT("L = " << L) {
             BOOST_CHECK_SMALL(h - hIdeal - onVapourRoot, 1e-6); // [J/mol]
@@ -648,4 +650,64 @@ BOOST_AUTO_TEST_CASE(SinglePhaseUsesStableRoot)
     }
 }
 
+// departurePhaseEnthalpy keeps the state's value type: its value is that of
+// the model-switch phaseEnthalpy, and its derivatives in temperature and in a
+// phase mole fraction match central differences of that value.
+BOOST_AUTO_TEST_CASE(DeparturePhaseEnthalpyCarriesDerivatives)
+{
+    using Eval = Opm::DenseAd::Evaluation<double, 2>;
+    constexpr double T = Opm::FlashTest::f1Temperature;
+    const auto cpTable = Opm::FlashTest::f1CpTable();
+
+    FlashCase<numComponentsF1> testCase{"derivative probe", f1Pressure, T, f1Z};
+    const auto outcome = runFlash<FluidSystemF1, EvaluationF1>(testCase);
+    BOOST_REQUIRE(!outcome.summary.single_phase);
+
+    for (const unsigned phaseIdx : {static_cast<unsigned>(FluidSystemF1::oilPhaseIdx),
+                                    static_cast<unsigned>(FluidSystemF1::gasPhaseIdx)}) {
+        BOOST_TEST_CONTEXT("phase " << phaseIdx) {
+            const auto w = phaseComposition<FluidSystemF1>(outcome.state, phaseIdx);
+
+            // the model-switch value at temperature t, with w_0 = w0
+            const auto valueAt = [&](const double t, const double w0) {
+                Opm::CompositionalFluidState<double, FluidSystemF1> fs;
+                fs.setTemperature(t);
+                fs.setPressure(FluidSystemF1::oilPhaseIdx, f1Pressure);
+                fs.setPressure(FluidSystemF1::gasPhaseIdx, f1Pressure);
+                fs.setMoleFraction(phaseIdx, 0, w0);
+                fs.setMoleFraction(phaseIdx, 1, w[1]);
+                return EnthalpyF1::phaseEnthalpy(fs, phaseIdx, cpTable,
+                                                 Opm::EnthalpyModel::eos_departure);
+            };
+
+            // temperature in slot 0, w_0 in slot 1
+            Opm::CompositionalFluidState<Eval, FluidSystemF1> fs;
+            fs.setTemperature(Eval::createVariable(T, 0));
+            fs.setPressure(FluidSystemF1::oilPhaseIdx, Eval(f1Pressure));
+            fs.setPressure(FluidSystemF1::gasPhaseIdx, Eval(f1Pressure));
+            fs.setMoleFraction(phaseIdx, 0, Eval::createVariable(w[0], 1));
+            fs.setMoleFraction(phaseIdx, 1, Eval(w[1]));
+            const Eval h = EnthalpyF1::departurePhaseEnthalpy(fs, phaseIdx, cpTable);
+
+            constexpr double dT = 1e-2; // [K]
+            constexpr double dw = 1e-5;
+            BOOST_CHECK_SMALL(h.value() - valueAt(T, w[0]), 1e-4); // [J/mol]
+            BOOST_CHECK_CLOSE(h.derivative(0),
+                              (valueAt(T + dT, w[0]) - valueAt(T - dT, w[0])) / (2.*dT),
+                              1e-4); // [%]
+            BOOST_CHECK_CLOSE(h.derivative(1),
+                              (valueAt(T, w[0] + dw) - valueAt(T, w[0] - dw)) / (2.*dw),
+                              1e-4); // [%]
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END() // DepartureModel
+
+// The names of the enthalpy models, as a program prints them.
+BOOST_AUTO_TEST_CASE(EnthalpyModelNames)
+{
+    BOOST_CHECK_EQUAL(Opm::enthalpyModelToString(Opm::EnthalpyModel::caloric), "caloric");
+    BOOST_CHECK_EQUAL(Opm::enthalpyModelToString(Opm::EnthalpyModel::eos_departure),
+                      "eos_departure");
+}

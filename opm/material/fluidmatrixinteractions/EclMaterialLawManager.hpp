@@ -191,6 +191,18 @@ public:
         return this->isTwoPhaseGasWater_() ? info.maxPcgo : info.maxPcow;
     }
 
+    /// Whether SWATINIT may scale the maximum capillary pressure up in
+    /// cells where the SWATINIT value is at or below the connate water
+    /// saturation.  If disabled, the capillary pressure curve of such a
+    /// cell is only scaled down, and left unscaled if honouring SWATINIT
+    /// would require a larger maximum capillary pressure.  Disabled by
+    /// default.
+    void setSwatinitScaleUpAtConnate(const bool enable)
+    { swatinitScaleUpAtConnate_ = enable; }
+
+    bool swatinitScaleUpAtConnate() const
+    { return swatinitScaleUpAtConnate_; }
+
     bool enableEndPointScaling() const
     { return enableEndPointScaling_; }
 
@@ -236,6 +248,16 @@ public:
 
     const EclEpsConfig& oilWaterConfig() const
     { return oilWaterConfig_; }
+
+    //! End-point scaling configuration of the imbibition curves (hysteresis).
+    const EclEpsConfig& gasOilImbibitionConfig() const
+    { return gasOilImbConfig_; }
+
+    const EclEpsConfig& gasWaterImbibitionConfig() const
+    { return gasWaterImbConfig_; }
+
+    const EclEpsConfig& oilWaterImbibitionConfig() const
+    { return oilWaterImbConfig_; }
 
     MaterialLawParams& materialLawParams(unsigned elemIdx)
     {
@@ -344,54 +366,30 @@ public:
         if (!enableHysteresis())
             return;
 
-        const std::size_t numElems = params_.materialLawParams.size();
         const bool is3p = (threePhaseApproach_ != EclMultiplexerApproach::TwoPhase &&
                            threePhaseApproach_ != EclMultiplexerApproach::OnePhase);
 
-        if (is3p) {
-            prevHysteresisState_.gasOilStates.resize(numElems);
-            prevHysteresisState_.oilWaterStates.resize(numElems);
-            prevHysteresisState_.gasWaterStates.clear();
-
-            for (std::size_t i = 0; i < numElems; ++i) {
-                EclHysteresisDynamicState<Scalar> goState, owState;
-                MaterialLaw::captureHysteresisStateThreePhase(
-                    params_.materialLawParams[i],
-                    goState, owState);
-                prevHysteresisState_.gasOilStates.capture(i, goState);
-                prevHysteresisState_.oilWaterStates.capture(i, owState);
-            }
-        } else if (threePhaseApproach_ == EclMultiplexerApproach::TwoPhase) {
-            auto& targetVec = (twoPhaseApproach_ == EclTwoPhaseApproach::GasOil)   ? prevHysteresisState_.gasOilStates :
-                              (twoPhaseApproach_ == EclTwoPhaseApproach::OilWater) ? prevHysteresisState_.oilWaterStates :
-                                                                                     prevHysteresisState_.gasWaterStates;
-            prevHysteresisState_.gasOilStates.clear();
-            prevHysteresisState_.oilWaterStates.clear();
-            prevHysteresisState_.gasWaterStates.clear();
-            targetVec.resize(numElems);
-
-            for (std::size_t i = 0; i < numElems; ++i) {
-                EclHysteresisDynamicState<Scalar> state;
-                MaterialLaw::captureHysteresisStateTwoPhase(
-                    params_.materialLawParams[i], state);
-                targetVec.capture(i, state);
-            }
-        }
+        captureHysteresisState_(
+            params_.materialLawParams,
+            prevHysteresisState_.gasOilStates,
+            prevHysteresisState_.oilWaterStates,
+            prevHysteresisState_.gasWaterStates,
+            is3p);
 
         if (params_.dirMaterialLawParams) {
-            captureDirectionalHysteresisState_(
+            captureHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsX_,
                 prevHysteresisState_.dirGasOilStatesX,
                 prevHysteresisState_.dirOilWaterStatesX,
                 prevHysteresisState_.dirGasWaterStatesX,
                 is3p);
-            captureDirectionalHysteresisState_(
+            captureHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsY_,
                 prevHysteresisState_.dirGasOilStatesY,
                 prevHysteresisState_.dirOilWaterStatesY,
                 prevHysteresisState_.dirGasWaterStatesY,
                 is3p);
-            captureDirectionalHysteresisState_(
+            captureHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsZ_,
                 prevHysteresisState_.dirGasOilStatesZ,
                 prevHysteresisState_.dirOilWaterStatesZ,
@@ -405,44 +403,30 @@ public:
         if (!enableHysteresis() || prevHysteresisState_.empty())
             return;
 
-        const std::size_t numElems = params_.materialLawParams.size();
         const bool is3p = (threePhaseApproach_ != EclMultiplexerApproach::TwoPhase &&
                            threePhaseApproach_ != EclMultiplexerApproach::OnePhase);
 
-        if (is3p) {
-            std::size_t goWagIndex = 0, owWagIndex = 0;
-            for (std::size_t i = 0; i < numElems; ++i) {
-                MaterialLaw::restoreHysteresisStateThreePhase(
-                    params_.materialLawParams[i],
-                    prevHysteresisState_.gasOilStates.restored(i, goWagIndex),
-                    prevHysteresisState_.oilWaterStates.restored(i, owWagIndex));
-            }
-        } else if (threePhaseApproach_ == EclMultiplexerApproach::TwoPhase) {
-            const auto& sourceVec = (twoPhaseApproach_ == EclTwoPhaseApproach::GasOil)   ? prevHysteresisState_.gasOilStates :
-                                    (twoPhaseApproach_ == EclTwoPhaseApproach::OilWater) ? prevHysteresisState_.oilWaterStates :
-                                                                                           prevHysteresisState_.gasWaterStates;
-            std::size_t wagIndex = 0;
-            for (std::size_t i = 0; i < numElems; ++i) {
-                MaterialLaw::restoreHysteresisStateTwoPhase(
-                    params_.materialLawParams[i],
-                    sourceVec.restored(i, wagIndex));
-            }
-        }
+        restoreHysteresisState_(
+            params_.materialLawParams,
+            prevHysteresisState_.gasOilStates,
+            prevHysteresisState_.oilWaterStates,
+            prevHysteresisState_.gasWaterStates,
+            is3p);
 
         if (params_.dirMaterialLawParams) {
-            restoreDirectionalHysteresisState_(
+            restoreHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsX_,
                 prevHysteresisState_.dirGasOilStatesX,
                 prevHysteresisState_.dirOilWaterStatesX,
                 prevHysteresisState_.dirGasWaterStatesX,
                 is3p);
-            restoreDirectionalHysteresisState_(
+            restoreHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsY_,
                 prevHysteresisState_.dirGasOilStatesY,
                 prevHysteresisState_.dirOilWaterStatesY,
                 prevHysteresisState_.dirGasWaterStatesY,
                 is3p);
-            restoreDirectionalHysteresisState_(
+            restoreHysteresisState_(
                 params_.dirMaterialLawParams->materialLawParamsZ_,
                 prevHysteresisState_.dirGasOilStatesZ,
                 prevHysteresisState_.dirOilWaterStatesZ,
@@ -531,7 +515,9 @@ private:
 
     void readGlobalThreePhaseOptions_(const Runspec& runspec);
 
-    void captureDirectionalHysteresisState_(
+    // Snapshot of one set of material law parameters: the cell parameters,
+    // or one direction of the directional ones.
+    void captureHysteresisState_(
         const std::vector<MaterialLawParams>& paramsVec,
         typename HysteresisStateSnapshot::PhaseStates& goVec,
         typename HysteresisStateSnapshot::PhaseStates& owVec,
@@ -569,7 +555,8 @@ private:
         }
     }
 
-    void restoreDirectionalHysteresisState_(
+    // The inverse of captureHysteresisState_().
+    void restoreHysteresisState_(
         std::vector<MaterialLawParams>& paramsVec,
         const typename HysteresisStateSnapshot::PhaseStates& goVec,
         const typename HysteresisStateSnapshot::PhaseStates& owVec,
@@ -616,6 +603,8 @@ private:
     std::vector<Scalar> maxAllowPc_;
     std::vector<bool> modifySwl_;
 
+    bool swatinitScaleUpAtConnate_{false};
+
     bool hasGas_{true};
     bool hasOil_{true};
     bool hasWater_{true};
@@ -623,6 +612,10 @@ private:
     EclEpsConfig gasOilConfig_;
     EclEpsConfig oilWaterConfig_;
     EclEpsConfig gasWaterConfig_;
+
+    EclEpsConfig gasOilImbConfig_;
+    EclEpsConfig oilWaterImbConfig_;
+    EclEpsConfig gasWaterImbConfig_;
 
     HysteresisStateSnapshot prevHysteresisState_{};
 };

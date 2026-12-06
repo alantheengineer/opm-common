@@ -45,10 +45,11 @@ public:
         return 0.4274802;
     }
 
-    static Scalar calcOmegaA(Scalar temperature, unsigned compIdx)
+    static Scalar calcOmegaA(Scalar temperature, const typename FluidSystem::EosRegion& eosRegion,
+                             unsigned compIdx)
     {
-        Scalar Tr = temperature / FluidSystem::criticalTemperature(compIdx);
-        Scalar omega = FluidSystem::acentricFactor(compIdx);
+        Scalar Tr = temperature / eosRegion.criticalTemperature(compIdx);
+        Scalar omega = eosRegion.acentricFactor(compIdx);
         Scalar f_omega = 0.48 + omega * (1.574 + omega * (-0.176));
         Valgrind::CheckDefined(f_omega);
 

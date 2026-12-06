@@ -70,13 +70,21 @@ void EclEpsConfig::initFromState(const EclipseState& eclState,
     }
 
     const auto& fp = eclState.fieldProps();
+    // The prefix selects the keywords of the imbibition curve ("I": IKRW, IPCW,
+    // ...). The drainage curve (no prefix) only depends on the plain keywords. In
+    // particular, an imbibition-only IKRWR must not switch the drainage curve to
+    // three-point scaling.
     auto hasKR = [&fp, &prefix, &suffix](const std::string& scaling)
     {
         return fp.has_double(prefix + "KR" + scaling + suffix);
     };
-    auto hasPC = [&fp, &prefix](const std::string& scaling)
+    // With Leverett (JFUNC) scaling the imbibition Pc keywords (IPCW, IPCG) are
+    // ignored, as before, instead of triggering the error below. The material
+    // law manager issues a warning about it.
+    auto hasPC = [&fp, &prefix, this](const std::string& scaling)
     {
-        return fp.has_double(prefix + "PC" + scaling);
+        return fp.has_double(prefix + "PC" + scaling)
+            && (prefix.empty() || !this->enableLeverettScaling_);
     };
 
     // check if we are supposed to scale the Y axis of the capillary pressure

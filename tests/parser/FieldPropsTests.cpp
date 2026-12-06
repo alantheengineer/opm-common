@@ -54,6 +54,9 @@
 #include <opm/input/eclipse/Deck/DeckKeyword.hpp>
 #include <opm/input/eclipse/Deck/DeckSection.hpp>
 
+#include <opm/input/eclipse/Parser/ErrorGuard.hpp>
+#include <opm/input/eclipse/Parser/InputErrorAction.hpp>
+#include <opm/input/eclipse/Parser/ParseContext.hpp>
 #include <opm/input/eclipse/Parser/Parser.hpp>
 
 #include <algorithm>
@@ -183,13 +186,14 @@ SIGMAV
 }
 
 BOOST_AUTO_TEST_CASE(SigmaDeckScalar) {
-    // SIGMA is a single global scalar (JSON schema: "size": 1), not a per-cell array like
-    // SIGMAV (schema: "data", no "size"). FieldProps::GRID::double_keywords is strictly a
-    // per-cell array registry: verify_deck_data() in FieldProps.cpp requires
-    // deck_data.size() == box.size() * num_value unconditionally, with no broadcast path for
-    // a single supplied value. SIGMA is intentionally not registered there; in dual-continuum
-    // runs applyDualPorosityScalars broadcasts its value into the SIGMAV carrier instead.
-    // This test proves the raw parse of a size-1 keyword works standalone.
+    // SIGMA is one record (JSON schema: "size": 1) with one item, not a per-cell array
+    // like SIGMAV (schema: "data", no "size"); the parser refuses a list.
+    // FieldProps::GRID::double_keywords is strictly a per-cell array registry:
+    // verify_deck_data() in FieldProps.cpp requires deck_data.size() == box.size() * num_value
+    // unconditionally, with no broadcast path for a single supplied value. SIGMA is
+    // intentionally not registered there; in dual-continuum runs applyDualPorosityScalars
+    // broadcasts its value into the SIGMAV carrier instead.
+    // This test proves the raw parse of a one-value SIGMA works standalone.
     std::string deck_string_sigma = R"(
 GRID
 
@@ -357,6 +361,103 @@ COPY
 
     BOOST_CHECK_THROW(FieldPropsManager(deck, Phases{true, true, true}, grid, TableManager{deck}),
                       OpmInputError);
+}
+
+namespace {
+
+// Deck in which PERMX is defined in layers 1-5 only, followed by a
+// user-supplied GRID section tail.
+std::string partiallyDefinedDeck(const std::string& tail)
+{
+    return R"(RUNSPEC
+DIMENS
+ 10 10 10 /
+GRID
+EQUALS
+ PERMX 100 2* 2* 1 5 /
+/
+)" + tail;
+}
+
+std::string undefinedOperationMessage(const std::string& deck_string)
+{
+    const auto deck = Opm::Parser{}.parseString(deck_string);
+
+    // Note: 'grid' must be mutable.
+    auto grid = Opm::EclipseGrid { 10, 10, 10 };
+
+    try {
+        Opm::FieldPropsManager(deck, Opm::Phases{true, true, true}, grid, Opm::TableManager{});
+    }
+    catch (const Opm::OpmInputError& e) {
+        return e.what();
+    }
+
+    return {};
+}
+
+} // Anonymous namespace
+
+BOOST_AUTO_TEST_CASE(UNDEFINED_SCALAR_OPERATION_REPORTS_BOX)
+{
+    const auto msg = undefinedOperationMessage(partiallyDefinedDeck(R"(MINVALUE
+ PERMX 50 /
+/
+)"));
+
+    BOOST_CHECK_MESSAGE(msg.find("PERMX does not have an original value in 500/1000 "
+                                 "active cells of the input box (1-10, 1-10, 1-10)") != std::string::npos,
+                        "Message was: " << msg);
+    BOOST_CHECK_MESSAGE(msg.find("MINVALUE cannot be applied") != std::string::npos,
+                        "Message was: " << msg);
+}
+
+BOOST_AUTO_TEST_CASE(UNDEFINED_SCALAR_OPERATION_REPORTS_SUBBOX)
+{
+    const auto msg = undefinedOperationMessage(partiallyDefinedDeck(R"(ADD
+ PERMX 50 2 3 4 5 4 7 /
+/
+)"));
+
+    BOOST_CHECK_MESSAGE(msg.find("PERMX does not have an original value in 8/16 "
+                                 "active cells of the input box (2-3, 4-5, 4-7)") != std::string::npos,
+                        "Message was: " << msg);
+    BOOST_CHECK_MESSAGE(msg.find("ADD cannot be applied") != std::string::npos,
+                        "Message was: " << msg);
+}
+
+BOOST_AUTO_TEST_CASE(UNDEFINED_OPERATE_SOURCE_REPORTS_BOX)
+{
+    const auto msg = undefinedOperationMessage(partiallyDefinedDeck(R"(PORO
+ 1000*0.2 /
+OPERATE
+ PORO 1 10 1 10 1 10 MULTA PERMX 2 3 /
+/
+)"));
+
+    BOOST_CHECK_MESSAGE(msg.find("Source array PERMX does not have an original value in 500/1000 "
+                                 "active cells of the input box (1-10, 1-10, 1-10)") != std::string::npos,
+                        "Message was: " << msg);
+    BOOST_CHECK_MESSAGE(msg.find("OPERATE MULTA cannot be applied") != std::string::npos,
+                        "Message was: " << msg);
+}
+
+BOOST_AUTO_TEST_CASE(UNDEFINED_OPERATER_SOURCE_REPORTS_REGION)
+{
+    const auto msg = undefinedOperationMessage(partiallyDefinedDeck(R"(PORO
+ 1000*0.2 /
+OPERNUM
+ 1000*1 /
+OPERATER
+ PORO 1 MULTA PERMX 2 3 /
+/
+)"));
+
+    BOOST_CHECK_MESSAGE(msg.find("Source array PERMX does not have an original value in 500/1000 "
+                                 "active cells of region 1 of region set OPERNUM") != std::string::npos,
+                        "Message was: " << msg);
+    BOOST_CHECK_MESSAGE(msg.find("OPERATER MULTA cannot be applied") != std::string::npos,
+                        "Message was: " << msg);
 }
 
 BOOST_AUTO_TEST_CASE(INVALID_COPY_PARTIALLY_DEFINED)
@@ -3960,6 +4061,157 @@ BOOST_AUTO_TEST_CASE(NegativeSigmavNamesTheCell) {
                           });
 }
 
+namespace {
+
+Opm::Deck sigmaArrayDeck(const std::string& gridKeywords)
+{
+    return Opm::Parser{}.parseString(
+        "RUNSPEC\n"
+        "OIL\nWATER\n"
+        "DIMENS\n 3 1 2 /\n"
+        "DUALPORO\n"
+        "GRID\n"
+        "DX\n 6*100 /\n"
+        "DY\n 6*100 /\n"
+        "DZ\n 6*10 /\n"
+        "TOPS\n 6*2000 /\n"
+        "PORO\n 3*0.20 3*0.01 /\n"
+        "PERMX\n 3*1.0 3*1000.0 /\n"
+        + gridKeywords + "\n");
+}
+
+Opm::Deck singlePorositySigmaDeck(const std::string& gridKeywords)
+{
+    return Opm::Parser{}.parseString(
+        "RUNSPEC\n"
+        "OIL\nWATER\n"
+        "DIMENS\n 3 1 1 /\n"
+        "GRID\n"
+        "DX\n 3*100 /\n"
+        "DY\n 3*100 /\n"
+        "DZ\n 3*10 /\n"
+        "TOPS\n 3*2000 /\n"
+        "PORO\n 3*0.20 /\n"
+        "PERMX\n 3*1.0 /\n"
+        + gridKeywords + "\n");
+}
+
+} // anonymous namespace
+
+BOOST_AUTO_TEST_CASE(SigmaListIsRefused) {
+    // SIGMA takes one value for the whole grid: the parser refuses a list,
+    // whether it gives one value per matrix cell or per cell, a repeat count,
+    // two different values or a defaulted second entry.
+    for (const auto* values : { "3*0.1", "6*0.1", "0.1 0.2", "0.1 1*", "2*" }) {
+        BOOST_CHECK_THROW(sigmaArrayDeck(std::string{ "SIGMA\n " } + values + " /\n"), Opm::OpmInputError);
+    }
+
+    // Also in a single-porosity deck, which does not use SIGMA.
+    BOOST_CHECK_THROW(singlePorositySigmaDeck("SIGMA\n 3*0.1 /\n"), Opm::OpmInputError);
+}
+
+BOOST_AUTO_TEST_CASE(DefaultedSigmaValueGivesNoCoupling) {
+    // A defaulted SIGMA value is taken as 0: on a 2x1x2 deck, SIGMA 1*
+    // leaves the grid without coupling, and a warning says that the value is
+    // defaulted.
+    const auto deckData = [](const std::string& sigma) {
+        return std::string{
+            "RUNSPEC\n"
+            "OIL\nWATER\n"
+            "DIMENS\n 2 1 2 /\n"
+            "DUALPORO\n"
+            "GRID\n"
+            "DX\n 4*100 /\n"
+            "DY\n 4*100 /\n"
+            "DZ\n 4*10 /\n"
+            "TOPS\n 4*2000 /\n"
+            "PORO\n 2*0.20 2*0.01 /\n"
+            "PERMX\n 2*1.0 2*1000.0 /\n"
+            "SIGMA\n "
+        } + sigma + " /\n";
+    };
+
+    const Opm::EclipseState es{ Opm::Parser{}.parseString(deckData("1*")) };
+    const auto& sigmav = es.fieldProps().get_double("SIGMAV");
+    BOOST_REQUIRE_EQUAL(sigmav.size(), 4U);
+    for (const auto value : sigmav) {
+        BOOST_CHECK_EQUAL(value, 0.0);
+    }
+    BOOST_CHECK(es.getInputNNC().input().empty());
+
+    BOOST_CHECK_EQUAL(warningsBuilding(deckData("1*")), 1U);
+    BOOST_CHECK_EQUAL(warningsBuilding(deckData("")), 1U);
+    BOOST_CHECK_EQUAL(warningsBuilding(deckData("0.1")), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(SigmaListMessageGivesTheCount) {
+    // The parser's message names SIGMA and gives the number of values.
+    BOOST_CHECK_EXCEPTION(sigmaArrayDeck("SIGMA\n 3*0.1 /\n"),
+                          Opm::OpmInputError,
+                          [](const Opm::OpmInputError& e)
+                          {
+                              return std::string{ e.what() }.find("Record contains too many items in keyword "
+                                                                  "SIGMA. Expected 1 items, found 3.")
+                                  != std::string::npos;
+                          });
+}
+
+BOOST_AUTO_TEST_CASE(SigmaListWithExtraDataIgnoredTakesTheFirstValue) {
+    // A parse context that ignores extra data keeps the first value of a
+    // list, as for any other keyword that takes one item.
+    Opm::ParseContext parseContext;
+    parseContext.update(Opm::ParseContext::PARSE_EXTRA_DATA, Opm::InputErrorAction::IGNORE);
+    Opm::ErrorGuard errors;
+    const auto deck = Opm::Parser{}.parseString("RUNSPEC\n"
+                                                "OIL\nWATER\n"
+                                                "DIMENS\n 3 1 2 /\n"
+                                                "DUALPORO\n"
+                                                "GRID\n"
+                                                "DX\n 6*100 /\n"
+                                                "DY\n 6*100 /\n"
+                                                "DZ\n 6*10 /\n"
+                                                "TOPS\n 6*2000 /\n"
+                                                "PORO\n 3*0.20 3*0.01 /\n"
+                                                "PERMX\n 3*1.0 3*1000.0 /\n"
+                                                "SIGMA\n 0.1 0.2 /\n",
+                                                parseContext, errors);
+    const Opm::EclipseState es{ deck };
+    const auto& sigmav = es.fieldProps().get_double("SIGMAV");
+    BOOST_REQUIRE_EQUAL(sigmav.size(), 6U);
+    for (const auto value : sigmav) {
+        BOOST_CHECK_CLOSE(value, 0.1, 1e-10);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(SigmaValueFillsEveryCell) {
+    // One SIGMA value fills SIGMAV in every cell, matrix and fracture.
+    const Opm::EclipseState es{ sigmaArrayDeck("SIGMA\n 0.1 /\n") };
+
+    const auto& sigmav = es.fieldProps().get_double("SIGMAV");
+    BOOST_REQUIRE_EQUAL(sigmav.size(), 6U);
+    for (const auto value : sigmav) {
+        BOOST_CHECK_CLOSE(value, 0.1, 1e-10);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(NegativeSigmaIsRefused) {
+    // A negative SIGMA value stops the input.
+    BOOST_CHECK_EXCEPTION(Opm::EclipseState{ sigmaArrayDeck("SIGMA\n -0.1 /\n") },
+                          Opm::OpmInputError,
+                          [](const Opm::OpmInputError& e)
+                          {
+                              return std::string{ e.what() }.find("The SIGMA value cannot be negative.")
+                                  != std::string::npos;
+                          });
+}
+
+BOOST_AUTO_TEST_CASE(SigmaValueWithoutDualPorosityIsAccepted) {
+    // One SIGMA value in a single-porosity deck does not stop the input; that
+    // run does not use SIGMA, so SIGMAV stays unset.
+    const Opm::EclipseState es{ singlePorositySigmaDeck("SIGMA\n 0.1 /\n") };
+    BOOST_CHECK(!es.fieldProps().has_double("SIGMAV"));
+}
+
 BOOST_AUTO_TEST_CASE(DPGRIDCopiesDefaultedProperties) {
     // Properties given for the matrix half only follow onto the fracture
     // twins; explicitly-supplied fracture values are kept.
@@ -3990,4 +4242,91 @@ BOOST_AUTO_TEST_CASE(DPGRIDCopiesDefaultedProperties) {
     const auto& poro = fpm.get_double("PORO");
     BOOST_CHECK_CLOSE(poro[2], 0.01, 1e-10);    // explicit fracture value kept
     BOOST_CHECK_CLOSE(poro[0], 0.20, 1e-10);
+}
+
+namespace {
+
+// ZMF of a three-component 4x1x1 grid whose third cell is inactive.  The
+// SOLUTION section is supplied by the caller.
+std::vector<double> activeZMF(const std::string& solution)
+{
+    const auto deck = Opm::Parser{}.parseString(R"(
+RUNSPEC
+OIL
+GAS
+DIMENS
+ 4 1 1 /
+COMPS
+ 3 /
+GRID
+DX
+ 4*10 /
+DY
+ 4*10 /
+DZ
+ 4*1 /
+TOPS
+ 4*2000 /
+ACTNUM
+ 1 1 0 1 /
+PORO
+ 4*0.2 /
+SOLUTION
+)" + solution);
+
+    Opm::EclipseGrid grid(deck);
+    BOOST_REQUIRE_EQUAL(grid.getNumActive(), 3U);
+
+    const Opm::Runspec runspec(deck);
+    const Opm::FieldPropsManager fpm(deck, runspec.phases(), grid,
+                                     Opm::TableManager(), runspec.numComps());
+
+    return fpm.get_double("ZMF");
+}
+
+// Component-major over the active cells: the first component of each
+// active cell, then the second, then the third.
+void checkActiveZMF(const std::vector<double>& zmf)
+{
+    const auto expected = std::vector<double> {
+        0.10, 0.20, 0.40,
+        0.30, 0.50, 0.35,
+        0.60, 0.30, 0.25,
+    };
+
+    BOOST_REQUIRE_EQUAL(zmf.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        BOOST_CHECK_CLOSE(zmf[i], expected[i], 1e-10);
+    }
+}
+
+} // anonymous namespace
+
+BOOST_AUTO_TEST_CASE(ZMFSkipsInactiveCells) {
+    checkActiveZMF(activeZMF(R"(
+ZMF
+ 0.10 0.20 0.30 0.40
+ 0.30 0.50 0.60 0.35
+ 0.60 0.30 0.10 0.25 /
+)"));
+}
+
+BOOST_AUTO_TEST_CASE(ZMFInBoxes) {
+    // Both boxes are smaller than the grid, and the second one holds the
+    // inactive cell.
+    checkActiveZMF(activeZMF(R"(
+BOX
+ 1 2 1 1 1 1 /
+ZMF
+ 0.10 0.20
+ 0.30 0.50
+ 0.60 0.30 /
+BOX
+ 3 4 1 1 1 1 /
+ZMF
+ 0.30 0.40
+ 0.60 0.35
+ 0.10 0.25 /
+ENDBOX
+)"));
 }

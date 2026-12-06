@@ -28,6 +28,7 @@
 
 #include <opm/common/OpmLog/OpmLog.hpp>
 
+#include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
 #include <opm/input/eclipse/EclipseState/EclipseState.hpp>
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
 
@@ -46,11 +47,133 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 namespace Opm {
+
+/*!
+ * \ingroup FluidSystem
+ *
+ * \brief The parameters of a component of GenericOilGasWaterFluidSystem.
+ */
+template <class Scalar>
+struct CompositionalComponentParam {
+    std::string name;
+    Scalar molar_mass; // unit: kg/mol
+    Scalar critic_temp; // unit: K
+    Scalar critic_pres; // unit: parscal
+    Scalar critic_vol; // unit: m^3/kmol
+    Scalar acentric_factor; // unit: dimension less
+    Scalar volume_shift; // dimensionless SSHIFT coefficient
+    // OMEGAA and OMEGAB; unset for the constants of the equation of state
+    std::optional<Scalar> omega_a;
+    std::optional<Scalar> omega_b;
+
+    CompositionalComponentParam(const std::string_view name_,
+                                const Scalar molar_mass_,
+                                const Scalar critic_temp_,
+                                const Scalar critic_pres_,
+                                const Scalar critic_vol_,
+                                const Scalar acentric_factor_,
+                                const Scalar volume_shift_ = 0.0,
+                                const std::optional<Scalar> omega_a_ = std::nullopt,
+                                const std::optional<Scalar> omega_b_ = std::nullopt)
+        : name(name_)
+        , molar_mass(molar_mass_)
+        , critic_temp(critic_temp_)
+        , critic_pres(critic_pres_)
+        , critic_vol(critic_vol_)
+        , acentric_factor(acentric_factor_)
+        , volume_shift(volume_shift_)
+        , omega_a(omega_a_)
+        , omega_b(omega_b_)
+    {}
+};
+
+/*!
+ * \ingroup FluidSystem
+ *
+ * \brief The fluid of one equation-of-state region of a compositional deck,
+ *        as GenericOilGasWaterFluidSystem takes it.
+ */
+template <class Scalar>
+struct CompositionalRegionParams {
+    std::vector<CompositionalComponentParam<Scalar>> components;
+    //! As a packed lower triangle (1,0), (2,0), (2,1), ...; empty without BIC.
+    std::vector<Scalar> interaction_coefficients;
+    //! The coefficients of the Lorentz-Bray-Clark viscosity correlation.
+    //! The same for every region: a deck has one LBCCOEF for all of them.
+    std::array<Scalar, 5> lbc_coefficients;
+};
+
+/*!
+ * \ingroup FluidSystem
+ *
+ * \brief The component parameters, the binary interaction coefficients and
+ *        the LBC viscosity coefficients of an equation-of-state region of a
+ *        deck. GenericOilGasWaterFluidSystem::initFromState() takes every region.
+ *
+ * It does not depend on the number of components of the fluid system, so a
+ * program can read a deck before it knows that number.
+ *
+ * \param config the compositional configuration of the deck
+ * \param eos_region the zero-based region, below the number of
+ *        equation-of-state regions of the deck (TABDIMS item 9)
+ *
+ * \throw std::runtime_error if the deck gives neither VCRIT nor ZCRIT
+ */
+template <class Scalar>
+CompositionalRegionParams<Scalar>
+compositionalRegionParams(const CompositionalConfig& config, const std::size_t eos_region)
+{
+    const auto& names = config.compName();
+    const auto& eos_props = config.eosProps(eos_region);
+    // Absent OMEGAA and OMEGAB entries hold the constants of the EOS type.
+    const auto& omega_a = config.omegaA(eos_region);
+    const auto& omega_b = config.omegaB(eos_region);
+
+    // Critical volume [m^3/mol] of a component. ZCRIT, when given, takes
+    // precedence over VCRIT: Vc = Zc R Tc / Pc.
+    const auto critical_volume = [&eos_props](const std::size_t compIdx) {
+        if (!eos_props.critical_z_factor.empty()) {
+            return eos_props.critical_z_factor[compIdx] * Constants<double>::R
+                * eos_props.critical_temperature[compIdx] / eos_props.critical_pressure[compIdx];
+        }
+        if (eos_props.critical_volume.empty()) {
+            throw std::runtime_error("The equation of state needs the critical volumes "
+                                     "from VCRIT or the critical Z-factors from ZCRIT.");
+        }
+        return eos_props.critical_volume[compIdx];
+    };
+
+    CompositionalRegionParams<Scalar> params;
+    for (std::size_t c = 0; c < config.numComps(); ++c) {
+        // we use m^3/kmol for the critic volume in the flash calculation, so we multiply 1.e3
+        // for the critic volume
+        params.components.emplace_back(names[c],
+                                       static_cast<Scalar>(eos_props.molecular_weights[c]),
+                                       static_cast<Scalar>(eos_props.critical_temperature[c]),
+                                       static_cast<Scalar>(eos_props.critical_pressure[c]),
+                                       static_cast<Scalar>(critical_volume(c) * 1.e3),
+                                       static_cast<Scalar>(eos_props.acentric_factors[c]),
+                                       c < eos_props.volume_shifts.size()
+                                           ? static_cast<Scalar>(eos_props.volume_shifts[c])
+                                           : Scalar {0},
+                                       static_cast<Scalar>(omega_a[c]),
+                                       static_cast<Scalar>(omega_b[c]));
+    }
+
+    const auto& bic = eos_props.binary_interaction_coefficient;
+    params.interaction_coefficients.assign(bic.begin(), bic.end());
+
+    const auto& lbc = config.lbcCoefficients();
+    std::ranges::copy(lbc, params.lbc_coefficients.begin());
+
+    return params;
+}
 
 /*!
  * \ingroup FluidSystem
@@ -87,39 +210,9 @@ namespace Opm {
         using ViscosityModel = Opm::ViscosityModels<Scalar, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
         using CubicEOS = Opm::CubicEOS<Scalar, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
         using WaterPvt = WaterPvtMultiplexer<Scalar>;
+        using EOSType = CompositionalConfig::EOSType;
 
-        struct ComponentParam {
-            std::string name;
-            Scalar molar_mass; // unit: g/mol
-            Scalar critic_temp; // unit: K
-            Scalar critic_pres; // unit: parscal
-            Scalar critic_vol; // unit: m^3/kmol
-            Scalar acentric_factor; // unit: dimension less
-            Scalar volume_shift; // dimensionless SSHIFT coefficient
-            // OMEGAA and OMEGAB; unset for the constants of the equation of state
-            std::optional<Scalar> omega_a;
-            std::optional<Scalar> omega_b;
-
-            ComponentParam(const std::string_view name_,
-                           const Scalar molar_mass_,
-                           const Scalar critic_temp_,
-                           const Scalar critic_pres_,
-                           const Scalar critic_vol_,
-                           const Scalar acentric_factor_,
-                           const Scalar volume_shift_ = 0.0,
-                           const std::optional<Scalar> omega_a_ = std::nullopt,
-                           const std::optional<Scalar> omega_b_ = std::nullopt)
-                : name(name_)
-                , molar_mass(molar_mass_)
-                , critic_temp(critic_temp_)
-                , critic_pres(critic_pres_)
-                , critic_vol(critic_vol_)
-                , acentric_factor(acentric_factor_)
-                , volume_shift(volume_shift_)
-                , omega_a(omega_a_)
-                , omega_b(omega_b_)
-            {}
-        };
+        using ComponentParam = CompositionalComponentParam<Scalar>;
 
         static bool phaseIsActive(unsigned phaseIdx)
         {
@@ -138,9 +231,10 @@ namespace Opm {
         template<typename Param>
         static void addComponent(const Param& param)
         {
+            auto& components = eos_regions_.front().components;
             // Check if the current size is less than the maximum allowed components.
-            if (component_param_.size() < numComponents) {
-                component_param_.push_back(param);
+            if (components.size() < numComponents) {
+                components.push_back(param);
             } else {
                 // Adding another component would exceed the limit.
                 throw std::runtime_error {
@@ -152,16 +246,50 @@ namespace Opm {
         }
 
         /*!
+         * \brief Set the binary interaction coefficients of the components,
+         *        for a fluid system that is configured without a deck.
+         *
+         * \param bic the coefficients as a packed lower triangle in the order
+         *        (1,0), (2,0), (2,1), (3,0), ..., the order in which
+         *        interactionCoefficient() reads them. An empty vector sets all
+         *        coefficients to zero.
+         *
+         * \throw std::invalid_argument if bic is neither empty nor of size
+         *        numComponents * (numComponents - 1) / 2
+         */
+        static void setInteractionCoefficients(std::vector<Scalar> bic)
+        {
+            const auto expected = static_cast<std::size_t>(numComponents) * (numComponents - 1) / 2;
+            if (!bic.empty() && bic.size() != expected) {
+                throw std::invalid_argument {
+                    fmt::format("Expected {} binary interaction coefficients for {} "
+                                "components, or none, got {}.",
+                                expected, NumComp, bic.size())
+                };
+            }
+            eos_regions_.front().interaction_coefficients = std::move(bic);
+        }
+
+        /*!
+         * \brief Set the coefficients of the Lorentz-Bray-Clark viscosity
+         *        correlation, for a fluid system that is configured without
+         *        a deck. From a deck, they come from the LBCCOEF keyword.
+         *        init() restores the defaults.
+         */
+        static void setLbcCoefficients(const std::array<Scalar, 5>& lbc)
+        {
+            lbc_coefficients_ = lbc;
+        }
+
+        /*!
          * \brief Initialize the fluid system using an ECL deck object
          */
         static void initFromState(const EclipseState& eclState, const Schedule& schedule)
         {
-            // TODO: we are not considering the EOS region for now
             const auto& comp_config = eclState.compositionalConfig();
             // how should we utilize the numComps from the CompositionalConfig?
             using FluidSystem = GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>;
             const std::size_t num_comps = comp_config.numComps();
-            // const std::size_t num_eos_region = comp_config.
 
             // CompositionalConfig is left empty for input the compositional path
             // cannot handle - CO2STORE and H2STORE runs return before any of it
@@ -183,39 +311,34 @@ namespace Opm {
                 };
             }
 
-            const auto& names = comp_config.compName();
-            const auto& eos_props = comp_config.eosProps(0);
-            // Absent OMEGAA and OMEGAB entries hold the constants of the EOS type.
-            const auto& omega_a = comp_config.omegaA(0);
-            const auto& omega_b = comp_config.omegaB(0);
+            // With several reservoir EOS regions, each keeps its own properties
+            // and equation of state. The molecular weights must agree: component
+            // masses cross region boundaries unchanged, which would otherwise
+            // change their amounts. Every region is read before the static data
+            // changes, so a rejected deck leaves the fluid system as it was.
+            const auto num_eos_regions = eclState.runspec().tabdims().getNumEosRes();
+            const auto& molecular_weights = comp_config.eosProps(0).molecular_weights;
+            std::vector<EosRegion> eos_regions;
+            eos_regions.reserve(num_eos_regions);
+            for (std::size_t region = 0; region < num_eos_regions; ++region) {
+                if (comp_config.eosProps(region).molecular_weights != molecular_weights) {
+                    throw std::runtime_error {
+                        fmt::format("The molecular weights of EOS region {} differ from "
+                                    "those of EOS region 1. All reservoir EOS regions "
+                                    "must use the same molecular weights.", region + 1)
+                    };
+                }
+                auto params = compositionalRegionParams<Scalar>(comp_config, region);
+                auto& eos_region = eos_regions.emplace_back();
+                eos_region.components = std::move(params.components);
+                eos_region.interaction_coefficients = std::move(params.interaction_coefficients);
+                eos_region.eos_type = comp_config.eosType(region);
+            }
+
             FluidSystem::init();
-            using CompParm = typename FluidSystem::ComponentParam;
-            for (std::size_t c = 0; c < num_comps; ++c) {
-                // we use m^3/kmol for the critic volume in the flash calculation, so we multiply 1.e3 for the critic volume
-                FluidSystem::addComponent(
-                    CompParm {names[c],
-                              static_cast<Scalar>(eos_props.molecular_weights[c]),
-                              static_cast<Scalar>(eos_props.critical_temperature[c]),
-                              static_cast<Scalar>(eos_props.critical_pressure[c]),
-                              static_cast<Scalar>(criticalVolume_(eos_props, c) * 1.e3),
-                              static_cast<Scalar>(eos_props.acentric_factors[c]),
-                              c < eos_props.volume_shifts.size()
-                                  ? static_cast<Scalar>(eos_props.volume_shifts[c])
-                                  : Scalar {0},
-                              static_cast<Scalar>(omega_a[c]),
-                              static_cast<Scalar>(omega_b[c])});
-            }
-
-            const auto& bic = eos_props.binary_interaction_coefficient;
-            if constexpr (std::is_same_v<Scalar, double>) {
-                interaction_coefficients_ = bic;
-            } else {
-                interaction_coefficients_.resize(bic.size());
-                std::ranges::copy(bic, interaction_coefficients_.begin());
-            }
-
-            const auto& lbc = comp_config.lbcCoefficients();
-            std::ranges::copy(lbc, lbc_coefficients_.begin());
+            eos_regions_ = std::move(eos_regions);
+            eos_type_from_deck_ = true;
+            std::ranges::copy(comp_config.lbcCoefficients(), lbc_coefficients_.begin());
 
             // Init. water pvt from deck
             waterPvt_->initFromState(eclState, schedule);
@@ -227,9 +350,9 @@ namespace Opm {
             waterPvt_ = std::make_shared<WaterPvt>();
             // Discard the previous configuration so subsequent component
             // registrations replace it.
-            component_param_.clear();
-            component_param_.reserve(numComponents);
-            interaction_coefficients_.clear();
+            eos_regions_.assign(1, EosRegion{});
+            eos_regions_.front().components.reserve(numComponents);
+            eos_type_from_deck_ = false;
             lbc_coefficients_ = ViscosityModel::defaultLBCCoefficients();
         }
 
@@ -239,98 +362,147 @@ namespace Opm {
         static void setWaterPvt(std::shared_ptr<WaterPvt> pvtObj)
         { waterPvt_ = std::move(pvtObj); }
 
-        /*!
-         * \brief The acentric factor of a component [].
-         *
-         * \copydetails Doxygen::compIdxParam
-         */
-        static Scalar acentricFactor(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
+        //! The number of reservoir EOS regions.
+        static std::size_t numEosRegions()
+        { return eos_regions_.size(); }
 
-            return component_param_[compIdx].acentric_factor;
+        /*!
+         * \brief The component properties and equation of state of a
+         *        reservoir EOS region.
+         */
+        class EosRegion
+        {
+        public:
+            //! The equation of state of the region.
+            EOSType eosType() const
+            { return eos_type; }
+
+            /*!
+             * \brief The acentric factor of a component [].
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            Scalar acentricFactor(unsigned compIdx) const
+            { return component_(compIdx).acentric_factor; }
+
+            /*!
+             * \brief Dimensionless volume-translation coefficient (SSHIFT).
+             *
+             * The component volume correction is s_c b_c, where b_c is the
+             * equation-of-state covolume.
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            Scalar volumeShift(unsigned compIdx) const
+            { return component_(compIdx).volume_shift; }
+
+            /*!
+             * \brief The \f$\Omega_a\f$ of a component from OMEGAA, or nothing
+             *        when the constant of the equation of state applies.
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            std::optional<Scalar> omegaA(unsigned compIdx) const
+            { return component_(compIdx).omega_a; }
+
+            /*!
+             * \brief The \f$\Omega_b\f$ of a component from OMEGAB, or nothing
+             *        when the constant of the equation of state applies.
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            std::optional<Scalar> omegaB(unsigned compIdx) const
+            { return component_(compIdx).omega_b; }
+
+            /*!
+             * \brief Critical temperature of a component [K].
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            Scalar criticalTemperature(unsigned compIdx) const
+            { return component_(compIdx).critic_temp; }
+
+            /*!
+             * \brief Critical pressure of a component [Pa].
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            Scalar criticalPressure(unsigned compIdx) const
+            { return component_(compIdx).critic_pres; }
+
+            /*!
+             * \brief Critical volume of a component [m3].
+             *
+             * \copydetails Doxygen::compIdxParam
+             */
+            Scalar criticalVolume(unsigned compIdx) const
+            { return component_(compIdx).critic_vol; }
+
+            /*!
+             * \brief Returns the interaction coefficient for two components.
+             */
+            Scalar interactionCoefficient(unsigned comp1Idx, unsigned comp2Idx) const
+            {
+                assert(isConsistent());
+                assert(comp1Idx < numComponents);
+                assert(comp2Idx < numComponents);
+                if (interaction_coefficients.empty() || comp2Idx == comp1Idx) {
+                    return 0.0;
+                }
+                // make sure row is the bigger value compared to column number
+                const auto [column, row] = std::minmax(comp1Idx, comp2Idx);
+                const unsigned index = (row * (row - 1) / 2 + column); // it is the current understanding
+                return interaction_coefficients[index];
+            }
+
+        private:
+            friend GenericOilGasWaterFluidSystem;
+
+            const ComponentParam& component_(unsigned compIdx) const
+            {
+                assert(isConsistent());
+                assert(compIdx < numComponents);
+                return components[compIdx];
+            }
+
+            std::vector<ComponentParam> components;
+            std::vector<Scalar> interaction_coefficients;
+            EOSType eos_type = EOSType::PR;
+        };
+
+        /*!
+         * \brief The component properties and equation of state of a
+         *        reservoir EOS region.
+         *
+         * \param eosRegionIdx The reservoir EOS region.
+         * \throw std::out_of_range if the fluid system does not have the region
+         */
+        static const EosRegion& eosRegion(unsigned eosRegionIdx)
+        {
+            if (eosRegionIdx >= numEosRegions()) {
+                throw std::out_of_range {
+                    fmt::format("EOS region {} is selected, but the fluid system has {}.",
+                                eosRegionIdx + 1, numEosRegions())
+                };
+            }
+            return eos_regions_[eosRegionIdx];
         }
 
         /*!
-         * \brief Dimensionless volume-translation coefficient (SSHIFT).
+         * \brief Set the equation of state of a fluid system set up without a
+         *        deck. It is Peng-Robinson unless set here.
          *
-         * The component volume correction is s_c b_c, where b_c is the
-         * equation-of-state covolume.
-         *
-         * \copydetails Doxygen::compIdxParam
+         * A deck fills absent OMEGAA and OMEGAB entries with the constants of
+         * its equation of state, so a fluid system initialised from a deck
+         * keeps the deck's equation of state and rejects the call.
          */
-        static Scalar volumeShift(unsigned compIdx)
+        static void setEosType(const EOSType type)
         {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].volume_shift;
-        }
-
-        /*!
-         * \brief The \f$\Omega_a\f$ of a component from OMEGAA, or nothing
-         *        when the constant of the equation of state applies.
-         *
-         * \copydetails Doxygen::compIdxParam
-         */
-        static std::optional<Scalar> omegaA(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].omega_a;
-        }
-
-        /*!
-         * \brief The \f$\Omega_b\f$ of a component from OMEGAB, or nothing
-         *        when the constant of the equation of state applies.
-         *
-         * \copydetails Doxygen::compIdxParam
-         */
-        static std::optional<Scalar> omegaB(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].omega_b;
-        }
-
-        /*!
-         * \brief Critical temperature of a component [K].
-         *
-         * \copydetails Doxygen::compIdxParam
-         */
-        static Scalar criticalTemperature(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].critic_temp;
-        }
-        /*!
-         * \brief Critical pressure of a component [Pa].
-         *
-         * \copydetails Doxygen::compIdxParam
-         */
-        static Scalar criticalPressure(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].critic_pres;
-        }
-        /*!
-        * \brief Critical volume of a component [m3].
-        *
-        * \copydetails Doxygen::compIdxParam
-        */
-        static Scalar criticalVolume(unsigned compIdx)
-        {
-            assert(isConsistent());
-            assert(compIdx < numComponents);
-
-            return component_param_[compIdx].critic_vol;
+            if (eos_type_from_deck_) {
+                throw std::logic_error("The equation of state of a fluid system "
+                                       "initialised from a deck cannot be changed.");
+            }
+            eos_regions_.front().eos_type = type;
         }
 
         //! \copydoc BaseFluidSystem::molarMass
@@ -339,7 +511,7 @@ namespace Opm {
             assert(isConsistent());
             assert(compIdx < numComponents);
 
-            return component_param_[compIdx].molar_mass;
+            return eos_regions_.front().components[compIdx].molar_mass;
         }
 
         /*!
@@ -350,24 +522,6 @@ namespace Opm {
          */
         static const std::array<Scalar, 5>& lbcCoefficients()
         { return lbc_coefficients_; }
-
-        /*!
-         * \brief Returns the interaction coefficient for two components.
-         *.
-         */
-        static Scalar interactionCoefficient(unsigned comp1Idx, unsigned comp2Idx)
-        {
-            assert(isConsistent());
-            assert(comp1Idx < numComponents);
-            assert(comp2Idx < numComponents);
-            if (interaction_coefficients_.empty() || comp2Idx == comp1Idx) {
-                return 0.0;
-            }
-            // make sure row is the bigger value compared to column number
-            const auto [column, row] = std::minmax(comp1Idx, comp2Idx);
-            const unsigned index = (row * (row - 1) / 2 + column); // it is the current understanding
-            return interaction_coefficients_[index];
-        }
 
         //! \copydoc BaseFluidSystem::phaseName
         static std::string_view phaseName(unsigned phaseIdx)
@@ -386,7 +540,7 @@ namespace Opm {
             assert(isConsistent());
             assert(compIdx < numComponents);
 
-            return component_param_[compIdx].name;
+            return eos_regions_.front().components[compIdx].name;
         }
 
         /*!
@@ -433,7 +587,8 @@ namespace Opm {
                 const auto rho = density(fluidState, paramCache, phaseIdx);
                 const auto molarDensity = rho / fluidState.averageMolarMass(phaseIdx);
                 return decay<LhsEval>(
-                    ViscosityModel::LBCWithMolarDensity(fluidState, molarDensity, phaseIdx));
+                    ViscosityModel::LBCWithMolarDensity(fluidState, molarDensity, phaseIdx,
+                                                        paramCache.eosRegion()));
             }
             else {
                 const LhsEval& p = decay<LhsEval>(fluidState.pressure(phaseIdx));
@@ -468,7 +623,8 @@ namespace Opm {
             const auto fugCoeff =
                 CubicEOS::computeFugacityCoefficient(fluidState, paramCache, phaseIdx, compIdx);
             const auto translation =
-                exp(-volumeShift(compIdx) * paramCache.Bi(phaseIdx, compIdx));
+                exp(-paramCache.eosRegion().volumeShift(compIdx)
+                    * paramCache.Bi(phaseIdx, compIdx));
 
             return decay<LhsEval>(fugCoeff * translation);
         }
@@ -577,36 +733,21 @@ namespace Opm {
 
     private:
         static bool isConsistent() {
-            return component_param_.size() == NumComp;
+            return eos_regions_.front().components.size() == NumComp;
         }
 
-        // Critical volume [m^3/mol] of a component. ZCRIT, when given, takes
-        // precedence over VCRIT: Vc = Zc R Tc / Pc.
-        static double criticalVolume_(const CompositionalConfig::EOSProps& props,
-                                      const std::size_t compIdx)
-        {
-            if (!props.critical_z_factor.empty()) {
-                return props.critical_z_factor[compIdx] * Constants<double>::R
-                    * props.critical_temperature[compIdx] / props.critical_pressure[compIdx];
-            }
-            if (props.critical_volume.empty()) {
-                throw std::runtime_error("The equation of state needs the critical volumes "
-                                         "from VCRIT or the critical Z-factors from ZCRIT.");
-            }
-            return props.critical_volume[compIdx];
-        }
-
-        static std::vector<ComponentParam> component_param_;
-        static std::vector<Scalar> interaction_coefficients_;
+        // Every reservoir EOS region; a fluid system set up without a deck has one.
+        static std::vector<EosRegion> eos_regions_;
+        static bool eos_type_from_deck_;
         static std::array<Scalar, 5> lbc_coefficients_;
         static std::shared_ptr<WaterPvt> waterPvt_;
 
     public:
         static std::string printComponentParams() {
             std::string result = "Components Information:\n";
-            for (const auto& param : component_param_) {
+            for (const auto& param : eos_regions_.front().components) {
                 result += fmt::format("Name: {}\n", param.name);
-                result += fmt::format("Molar Mass: {} g/mol\n", param.molar_mass);
+                result += fmt::format("Molar Mass: {} kg/mol\n", param.molar_mass);
                 result += fmt::format("Critical Temperature: {} K\n", param.critic_temp);
                 result += fmt::format("Critical Pressure: {} Pascal\n", param.critic_pres);
                 result += fmt::format("Critical Volume: {} m^3/kmol\n", param.critic_vol);
@@ -618,12 +759,12 @@ namespace Opm {
     };
 
     template <class Scalar, int NumComp, bool enableWater>
-    std::vector<typename GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::ComponentParam>
-    GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::component_param_;
+    std::vector<typename GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::EosRegion>
+    GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::eos_regions_(1);
 
     template <class Scalar, int NumComp, bool enableWater>
-    std::vector<Scalar>
-    GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::interaction_coefficients_;
+    bool
+    GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>::eos_type_from_deck_ = false;
 
     template <class Scalar, int NumComp, bool enableWater>
     std::array<Scalar, 5>

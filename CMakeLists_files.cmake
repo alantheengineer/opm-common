@@ -257,6 +257,7 @@ list(APPEND MAIN_SOURCE_FILES
   opm/input/eclipse/Schedule/MSW/Compsegs.cpp
   opm/input/eclipse/Schedule/MSW/icd.cpp
   opm/input/eclipse/Schedule/MSW/MSWKeywordHandlers.cpp
+  opm/input/eclipse/Schedule/MSW/MswTracker.cpp
   opm/input/eclipse/Schedule/MSW/Segment.cpp
   opm/input/eclipse/Schedule/MSW/SegmentHeatTransfer.cpp
   opm/input/eclipse/Schedule/MSW/SegmentMatcher.cpp
@@ -313,6 +314,7 @@ list(APPEND MAIN_SOURCE_FILES
   opm/input/eclipse/Schedule/Well/WellBrineProperties.cpp
   opm/input/eclipse/Schedule/Well/WellCompletionKeywordHandlers.cpp
   opm/input/eclipse/Schedule/Well/WellConnections.cpp
+  opm/input/eclipse/Schedule/Well/WellControlTracker.cpp
   opm/input/eclipse/Schedule/Well/WellEconProductionLimits.cpp
   opm/input/eclipse/Schedule/Well/WellEnums.cpp
   opm/input/eclipse/Schedule/Well/WellFoamProperties.cpp
@@ -561,6 +563,7 @@ list(APPEND TEST_SOURCE_FILES
   tests/test_LinearisedOutputTable.cpp
   tests/test_LogiHEAD.cpp
   tests/test_messagelimiter.cpp
+  tests/test_MswTracker.cpp
   tests/test_nonuniformtablelinear.cpp
   tests/test_OpmInputError_format.cpp
   tests/test_OpmLog.cpp
@@ -715,6 +718,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_binarycoefficients.cpp
   tests/test_densead.cpp
   tests/test_EvaluationFormat.cpp
+  tests/test_opmflash.cpp
   tests/test_SymmTensor.cpp
   tests/material/test_blackoilfluidstate.cpp
   tests/material/test_blackoilfluidsystem_nonstatic.cpp
@@ -729,6 +733,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_eclblackoilfluidsystemnonstatic.cpp
   tests/material/test_eclblackoilpvt.cpp
   tests/material/test_eos_omega.cpp
+  tests/material/test_eos_regions.cpp
   tests/material/test_fluidmatrixinteractions.cpp
   tests/material/test_fluidsystems.cpp
   tests/material/test_h2brinepvt.cpp
@@ -740,8 +745,10 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_phflash.cpp
   tests/material/test_ptflash_jacobian_reuse.cpp
   tests/material/test_ptflash_newton_residual_scale.cpp
+  tests/material/test_ptflash_pressure_derivatives.cpp
   tests/material/test_ptflash_ssi_newton_fallback.cpp
   tests/material/test_ptflash_trivial_root.cpp
+  tests/material/test_rachford_rice.cpp
   tests/material/test_saturation_pressure.cpp
   tests/material/test_tabulation.cpp
   tests/material/test_threecomponents_ptflash.cpp
@@ -925,6 +932,7 @@ list(APPEND PROGRAM_SOURCE_FILES
   examples/co2brinepvt.cpp
   examples/hysteresis.cpp
   examples/plot_ms_wells.cpp
+  examples/opmflash.cpp
 )
 
 list(APPEND PUBLIC_HEADER_FILES
@@ -1221,6 +1229,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/input/eclipse/Schedule/MSW/Segment.hpp
   opm/input/eclipse/Schedule/MSW/SegmentHeatTransfer.hpp
   opm/input/eclipse/Schedule/MSW/SegmentMatcher.hpp
+  opm/input/eclipse/Schedule/MSW/MswTracker.hpp
   opm/input/eclipse/Schedule/MSW/makeMSWellFromStandardWell.hpp
   opm/input/eclipse/Schedule/MSW/Valve.hpp
   opm/input/eclipse/Schedule/MSW/WellSegments.hpp
@@ -1244,6 +1253,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/input/eclipse/Schedule/ResCoup/ReservoirCouplingKeywordHandlers.hpp
   opm/input/eclipse/Schedule/ResCoup/Slaves.hpp
   opm/input/eclipse/Schedule/ResCoup/WriteCouplingFile.hpp
+  opm/input/eclipse/Schedule/RequisiteSummaryVector.hpp
   opm/input/eclipse/Schedule/RptschedKeywordNormalisation.hpp
   opm/input/eclipse/Schedule/Schedule.hpp
   opm/input/eclipse/Schedule/ScheduleBlock.hpp
@@ -1295,6 +1305,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/input/eclipse/Schedule/Well/Well.hpp
   opm/input/eclipse/Schedule/Well/WellBrineProperties.hpp
   opm/input/eclipse/Schedule/Well/WellConnections.hpp
+  opm/input/eclipse/Schedule/Well/WellControlTracker.hpp
   opm/input/eclipse/Schedule/Well/WellEconProductionLimits.hpp
   opm/input/eclipse/Schedule/Well/WellEnums.hpp
   opm/input/eclipse/Schedule/Well/WellFoamProperties.hpp
@@ -1320,6 +1331,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/io/eclipse/ERst.hpp
   opm/io/eclipse/ESmry.hpp
   opm/io/eclipse/EclFile.hpp
+  opm/io/eclipse/ByteOrder.hpp
   opm/io/eclipse/EclIOdata.hpp
   opm/io/eclipse/EclOutput.hpp
   opm/io/eclipse/FluxFile.hpp
@@ -1360,6 +1372,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/common/ConditionalStorage.hpp
   opm/material/common/EnsureFinalized.hpp
   opm/material/common/FastSmallVector.hpp
+  opm/material/common/GpuTableHelpers.hpp
   opm/material/common/HasMemberGeneratorMacros.hpp
   opm/material/common/IntervalTabulated2DFunction.hpp
   opm/material/common/MathToolbox.hpp

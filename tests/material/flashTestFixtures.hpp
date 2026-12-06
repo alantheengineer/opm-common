@@ -103,6 +103,15 @@ public:
     using ParameterCache = PTFlashParameterCache<ValueType, TwoComponentFluidSystem<Scalar>>;
     using ViscosityModel = ViscosityModels<Scalar, TwoComponentFluidSystem<Scalar>>;
     using CubicEOS = ::Opm::CubicEOS<Scalar, TwoComponentFluidSystem<Scalar>>;
+    using EOSType = CompositionalConfig::EOSType;
+
+    //! The equation of state, Peng-Robinson unless set.
+    static EOSType eosType()
+    { return eos_type_; }
+
+    //! Set the equation of state.
+    static void setEosType(const EOSType type)
+    { eos_type_ = type; }
 
     static bool phaseIsActive(unsigned phaseIdx)
     {
@@ -253,6 +262,9 @@ public:
 
         return (phaseIdx == 1);
     }
+
+private:
+    static inline EOSType eos_type_ = EOSType::PR;
 };
 
 /*!
@@ -511,8 +523,10 @@ runFlash(const FlashCase<FluidSystem::numComponents>& testCase)
     outcome.state = makeInitialState<FluidSystem, Evaluation>(
         testCase.pressure, testCase.temperature, testCase.z);
 
+    // The case's equation of state stays set for checks on the outcome.
+    FluidSystem::setEosType(testCase.eos_type);
     outcome.summary.single_phase = Flash::solve(outcome.state, testCase.method,
-                                                testCase.tolerance, testCase.eos_type,
+                                                testCase.tolerance,
                                                 testCase.verbosity);
 
     outcome.summary.L = Opm::getValue(outcome.state.L());

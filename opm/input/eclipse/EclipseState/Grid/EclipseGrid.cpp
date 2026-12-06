@@ -105,6 +105,42 @@ void apply_GRIDUNIT(const UnitSystem& deck_units, const UnitSystem& grid_units, 
                            [scale_factor](const auto& v) { return v * scale_factor; });
 }
 
+// DPGRID with corner-point input may give ZCORN for the matrix layers only. The
+// fracture layers then repeat the matrix layers, stacked below them column by
+// column as with block-centred input, so that every pillar stays monotone. A
+// fracture cell takes its geometry from its matrix twin, so these corners only
+// complete the grid.
+std::vector<double> stackFractureLayers(const std::vector<double>& matrixZcorn,
+                                        const std::size_t nx,
+                                        const std::size_t ny,
+                                        const std::size_t nz)
+{
+    const std::size_t half = nz / 2;
+    const ZcornMapper matrix(nx, ny, half);
+    const ZcornMapper full(nx, ny, nz);
+
+    // The matrix layers come first in the corner point arrays.
+    std::vector<double> zcorn(8 * nx * ny * nz);
+    std::ranges::copy(matrixZcorn, zcorn.begin());
+
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                const double thickness = matrixZcorn[matrix.index(i, j, half - 1, c + 4)]
+                                       - matrixZcorn[matrix.index(i, j, 0, c)];
+                for (std::size_t k = 0; k < half; ++k) {
+                    for (const int corner : {c, c + 4}) {
+                        zcorn[full.index(i, j, k + half, corner)] =
+                            zcorn[full.index(i, j, k, corner)] + thickness;
+                    }
+                }
+            }
+        }
+    }
+
+    return zcorn;
+}
+
 }
 EclipseGrid::EclipseGrid()
     : GridDims(),
@@ -334,13 +370,6 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
                                             "layers the fracture cells.", this->getNZ()),
                                 location);
         }
-
-        if (deck.hasKeyword<ParserKeywords::DPGRID>() && deck.hasKeyword<ParserKeywords::ZCORN>()) {
-            throw OpmInputError("DPGRID is supported for block-centred grid input only; "
-                                "with corner-point input specify both halves explicitly.",
-                                deck.get<ParserKeywords::DPGRID>().front().location());
-        }
-
     }
 
     if (deck.hasKeyword<ParserKeywords::MAPAXES>())
@@ -453,6 +482,64 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
 
     std::size_t EclipseGrid::matrixCellCount(const std::array<int, 3>& cartDims) {
         return (static_cast<std::size_t>(cartDims[0]) * cartDims[1] * cartDims[2]) / 2;
+    }
+
+    EclipseGrid EclipseGrid::continuumGrid(const Continuum continuum) const {
+        if (!this->m_dualPorosity) {
+            throw std::invalid_argument {
+                "continuumGrid() is meaningful only for a dual-continuum grid"
+            };
+        }
+
+        if (!this->lgr_children_cells.empty() || !this->m_aquifer_cells.empty() ||
+            this->m_thetav.has_value() || this->m_rv.has_value())
+        {
+            throw std::invalid_argument {
+                "continuumGrid() is not supported for grids with local grid refinement, "
+                "numerical aquifers or radial geometry"
+            };
+        }
+
+        const std::size_t half = this->getCartesianSize() / 2;
+        const std::size_t first = (continuum == Continuum::Fracture) ? half : 0;
+
+        EclipseGrid grid(*this);
+        grid.m_dualPorosity = false;
+        grid.m_dualPermeability = false;
+        grid.m_nz = this->getNZ() / 2;
+
+        // Both continua have the geometry of the matrix half, which comes first
+        // in the corner point arrays.
+        grid.m_zcorn.resize(8 * half);
+        grid.m_input_zcorn.reset();
+        grid.m_input_coord.reset();
+
+        if (this->m_minpvVector.size() == this->getCartesianSize()) {
+            grid.m_minpvVector.assign(this->m_minpvVector.begin() + first,
+                                      this->m_minpvVector.begin() + first + half);
+        }
+
+        // The depth edits are indexed by active cell, matrix cells first.
+        grid.m_depth.reset();
+        if (this->m_depth.has_value()) {
+            const auto isActive = [](const int value) { return value > 0; };
+            const auto numActiveMatrix =
+                std::count_if(this->m_actnum.begin(), this->m_actnum.begin() + half, isActive);
+            const auto numActiveHalf =
+                std::count_if(this->m_actnum.begin() + first, this->m_actnum.begin() + first + half,
+                              isActive);
+            const auto begin = this->m_depth->begin()
+                + ((continuum == Continuum::Fracture) ? numActiveMatrix : 0);
+            grid.m_depth = std::vector<double>(begin, begin + numActiveHalf);
+        }
+
+        // Rebuild the active cell mappings of the half. Done last, with the
+        // dual-continuum flags cleared, as it uses the layer count set above.
+        const std::vector<int> actnum(this->m_actnum.begin() + first,
+                                      this->m_actnum.begin() + first + half);
+        grid.resetACTNUM(actnum.data());
+
+        return grid;
     }
 
     void EclipseGrid::initGrid(const Deck& deck, const int* actnum)
@@ -803,17 +890,15 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
         std::vector<double> DY = EclipseGrid::createDVector(  this->getNXYZ(), 1 , "DY" , "DYV" , deck);
         std::vector<double> DZ = EclipseGrid::createDVector(  this->getNXYZ(), 2 , "DZ" , "DZV" , deck);
 
-        // DPGRID: the fracture system shares the matrix geometry — the matrix
-        // half's cell sizes are copied onto the fracture half. Sizes the deck
-        // gave for fracture cells that differ are replaced, with a warning.
-        // Depths follow through the twin-depth contract; the stacked corner
-        // depths built below stay pillar-monotone.
+        // A fracture cell takes all its geometry from its matrix twin, so DX, DY
+        // and DZ given for the fracture half are not used. Say so when they differ.
+        // With DPGRID the fracture half's sizes are also replaced here, which keeps
+        // the stacked corner depths built below pillar-monotone; depths follow
+        // through the twin-depth contract.
         // Odd NZ is rejected just after initGrid(); the parity guard here keeps
-        // the copy loop in bounds until that rejection fires.
-        if (this->m_dualPorosity &&
-            deck.hasKeyword<ParserKeywords::DPGRID>() &&
-            this->getNZ() % 2 == 0)
-        {
+        // the loops in bounds until that rejection fires.
+        if (this->m_dualPorosity && this->getNZ() % 2 == 0) {
+            const bool dpgrid = deck.hasKeyword<ParserKeywords::DPGRID>();
             const std::size_t half = this->getCartesianSize() / 2;
             std::size_t replaced = 0;
             for (const auto& [sizes, key] : {std::pair{&DX, "DX"}, std::pair{&DY, "DY"}, std::pair{&DZ, "DZ"}}) {
@@ -828,17 +913,23 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
                     replaced += ((*sizes)[this->fractureTwin(g)] != (*sizes)[g]);
                 }
             }
-            for (std::size_t g = 0; g < half; ++g) {
-                DX[this->fractureTwin(g)] = DX[g];
-                DY[this->fractureTwin(g)] = DY[g];
-                DZ[this->fractureTwin(g)] = DZ[g];
+            if (dpgrid) {
+                for (std::size_t g = 0; g < half; ++g) {
+                    DX[this->fractureTwin(g)] = DX[g];
+                    DY[this->fractureTwin(g)] = DY[g];
+                    DZ[this->fractureTwin(g)] = DZ[g];
+                }
             }
             if (replaced > 0) {
-                const auto message = fmt::format("DPGRID: the fracture cells take the sizes of their "
+                const auto& keyword = dpgrid ? deck.get<ParserKeywords::DPGRID>().back()
+                    : deck.hasKeyword<ParserKeywords::DUALPORO>()
+                    ? deck.get<ParserKeywords::DUALPORO>().back()
+                    : deck.get<ParserKeywords::DUALPERM>().back();
+                const auto message = fmt::format("{}: the fracture cells take the sizes of their "
                                                  "matrix cells; {} values of DX, DY or DZ given for "
-                                                 "fracture cells differ and are not used.", replaced);
-                OpmLog::warning(Log::fileMessage(deck.get<ParserKeywords::DPGRID>().back().location(),
-                                                 message));
+                                                 "fracture cells differ and are not used.",
+                                                 dpgrid ? "DPGRID" : keyword.name(), replaced);
+                OpmLog::warning(Log::fileMessage(keyword.location(), message));
             }
         }
 
@@ -917,7 +1008,16 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
                                      std::array<double,8>& Z) const
     {
         this->assertGlobalIndex(globalIndex);
-        auto ijk = this->getIJK(globalIndex);
+
+        // The fracture system has no geometry of its own, it is co-located with the
+        // matrix. All geometric queries of a fracture cell go through here, so it
+        // reports the corners of its matrix twin instead of those of the stacked
+        // fracture half.
+        const auto index = this->isFractureCell(globalIndex)
+            ? this->matrixTwin(globalIndex)
+            : globalIndex;
+
+        const auto ijk = this->getIJK(index);
         this->getCellCorners(ijk, this->getNXYZ(), X, Y, Z);
     }
 
@@ -1401,6 +1501,17 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
         const auto& coord = deck.get<ParserKeywords::COORD>().back();
         const auto& zcorn = deck.get<ParserKeywords::ZCORN>().back();
 
+        if (zcorn.getDataSize() < 8 * this->getCartesianSize()) {
+            // ZCORN of the matrix layers only, which assertCornerPointKeywords()
+            // accepts with DPGRID.
+            this->initCornerPointGrid(coord.getSIDoubleData(),
+                                      stackFractureLayers(zcorn.getSIDoubleData(),
+                                                          this->getNX(), this->getNY(),
+                                                          this->getNZ()),
+                                      nullptr);
+            return;
+        }
+
         this->initCornerPointGrid(coord.getSIDoubleData(),
                                   zcorn.getSIDoubleData(),
                                   nullptr);
@@ -1422,11 +1533,22 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
         {
             const auto& ZCORNKeyWord = deck.get<ParserKeywords::ZCORN>().back();
 
-            if (ZCORNKeyWord.getDataSize() != static_cast<std::size_t>(8*nx*ny*nz)) {
-                const std::string msg =
+            // A dual-porosity run with DPGRID may give ZCORN for the matrix
+            // layers, the upper half, only.
+            const bool matrixHalf = this->m_dualPorosity && (nz % 2 == 0)
+                && deck.hasKeyword<ParserKeywords::DPGRID>();
+
+            const auto size = ZCORNKeyWord.getDataSize();
+            const auto fullSize = static_cast<std::size_t>(8*nx*ny*nz);
+            if ((size != fullSize) && !(matrixHalf && (2 * size == fullSize))) {
+                std::string msg =
                     "Wrong size of the ZCORN keyword: Expected 8*nx*ny*nz = "
-                    + std::to_string(static_cast<long long>(8*nx*ny*nz)) + " is "
-                    + std::to_string(static_cast<long long>(ZCORNKeyWord.getDataSize()));
+                    + std::to_string(fullSize);
+                if (matrixHalf) {
+                    msg += ", or with DPGRID 4*nx*ny*nz = " + std::to_string(fullSize / 2)
+                        + " for the matrix layers only,";
+                }
+                msg += " is " + std::to_string(size);
                 OpmLog::error(msg);
                 throw std::invalid_argument(msg);
             }
@@ -1914,19 +2036,13 @@ std::vector<double> EclipseGrid::createDVector(const std::array<int,3>& dims, st
         if (corner_index >= 8)
             throw std::invalid_argument("Invalid corner position");
         {
-            const std::array<int, 3> dims = getNXYZ();
-
             std::array<double,8> X = {0.0};
             std::array<double,8> Y = {0.0};
             std::array<double,8> Z = {0.0};
 
-            std::array<int, 3> ijk;
-
-            ijk[0] = i;
-            ijk[1] = j;
-            ijk[2] = k;
-
-            getCellCorners(ijk, dims, X, Y, Z );
+            // Through the global-index overload, so that a fracture cell
+            // reports the corners of its matrix twin.
+            this->getCellCorners(this->getGlobalIndex(i, j, k), X, Y, Z);
 
             return std::array<double, 3> {{X[corner_index], Y[corner_index], Z[corner_index]}};
         }
