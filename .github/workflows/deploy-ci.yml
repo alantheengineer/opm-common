@@ -75,12 +75,14 @@ jobs:
           path: .ccache
           key: ccache-${{ runner.os }}-sanitizers-${{ github.sha }}
           restore-keys: ccache-${{ runner.os }}-sanitizers-
+      # GCC documents that the sanitizers give false -Wmaybe-uninitialized warnings, here from
+      # <regex> in libstdc++ 13; the release build above still checks for that warning
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=RelWithDebInfo
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wno-maybe-uninitialized"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
           -DOPM_ENABLE_PYTHON=OFF
